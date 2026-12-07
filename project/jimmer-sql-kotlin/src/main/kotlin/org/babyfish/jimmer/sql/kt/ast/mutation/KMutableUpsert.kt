@@ -33,6 +33,17 @@ interface KMutableUpsert<E : Any, B : KPropsLike> {
     )
 
     fun updateWhere(vararg predicates: KNonNullExpression<Boolean>?)
+
+    /**
+     * 强制走原生语句（一条 SQL），即使客户端的触发器类型不是 `BINLOG_ONLY`。
+     *
+     * 默认行为：非 `BINLOG_ONLY` 时 jimmer 要求写库语句能给出 old/new 行镜像（发精确的
+     * 事务级实体事件），原生 upsert 给不出 ⇒ 退回物化计划（先查询再逐行写，多条 SQL）。
+     *
+     * 调用方明确知道「这张表不需要事务级实体事件」时用这个开关跳过那条保守规则。
+     * ⚠️ 对确实有实体监听器的表使用会让事件不精确。
+     */
+    fun forceNative()
 }
 
 interface KMutableUpsertReturning<E : Any, B : KPropsLike> :

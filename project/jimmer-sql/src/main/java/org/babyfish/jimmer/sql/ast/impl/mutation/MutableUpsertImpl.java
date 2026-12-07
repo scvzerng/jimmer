@@ -67,6 +67,12 @@ public final class MutableUpsertImpl<S extends TableLike<?>>
     }
 
     @Override
+    public MutableUpsert<S> forceNative() {
+        markForceNative();
+        return this;
+    }
+
+    @Override
     void validateSemantics() {
         List<Target> targets = new ArrayList<>();
         for (Assignment assignment : assignments.values()) {

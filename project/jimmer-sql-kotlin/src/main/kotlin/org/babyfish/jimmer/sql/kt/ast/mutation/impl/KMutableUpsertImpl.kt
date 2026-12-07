@@ -59,4 +59,8 @@ internal class KMutableUpsertImpl<E : Any, B : KPropsLike>(
     override fun updateWhere(vararg predicates: KNonNullExpression<Boolean>?) {
         javaUpsert.updateWhere(*predicates.mapNotNull { it as Predicate? }.toTypedArray())
     }
+
+    override fun forceNative() {
+        javaUpsert.forceNative()
+    }
 }

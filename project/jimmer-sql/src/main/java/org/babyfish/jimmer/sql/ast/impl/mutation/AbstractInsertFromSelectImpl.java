@@ -85,6 +85,19 @@ abstract class AbstractInsertFromSelectImpl<S extends TableLike<?>>
 
     private boolean materializedIdRequired;
 
+    /**
+     * 调用方显式 opt-in：即使客户端不是 {@code BINLOG_ONLY}
+     * （即事务级实体事件需要 old/new 行镜像），也强制走原生语句（一条 SQL）。
+     *
+     * <p>只在「这张表不需要事务级实体事件」时使用 ——
+     * 否则事件会不精确（原生语句只回 requested 的列）。</p>
+     */
+    private boolean forceNative;
+
+    protected void markForceNative() {
+        this.forceNative = true;
+    }
+
     @Nullable
     private Target implicitSequenceIdTarget;
 
@@ -417,7 +430,12 @@ abstract class AbstractInsertFromSelectImpl<S extends TableLike<?>>
         }
         InsertFromSelectContext ctx = new NativeInsertFromSelectContext(null, returningSelections);
         InsertFromSelectRenderer renderer = dialect.getInsertFromSelectRenderer();
-        if (getSqlClient().getTriggerType() != TriggerType.BINLOG_ONLY &&
+        // 🚩 **forceNative 是调用方显式 opt-in 的开关** ——
+        //    默认行为是「TRANSACTION_ONLY 下原生语句给不出 old/new 行镜像 ⇒ 退回物化计划」，
+        //    这对有实体监听器的表是必要的（否则事件不精确）。
+        //    调用方自己知道这张表不需要事务级实体事件时，用 forceNative 强制走原生语句（一条 SQL）。
+        if (!forceNative &&
+                getSqlClient().getTriggerType() != TriggerType.BINLOG_ONLY &&
                 !renderer.isTransactionTriggerSupported(ctx)) {
             return true;
         }
