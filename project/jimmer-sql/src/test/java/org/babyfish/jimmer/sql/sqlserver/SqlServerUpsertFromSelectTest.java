@@ -5,8 +5,13 @@ import org.babyfish.jimmer.sql.common.AbstractMutationTest;
 import org.babyfish.jimmer.sql.common.NativeDatabases;
 import org.babyfish.jimmer.sql.dialect.SqlServerDialect;
 import org.babyfish.jimmer.sql.model.BookStoreTable;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.util.List;
 
 /**
  * SqlServer 的 upsert —— 走原生 {@code MERGE}（末尾必须带分号）
@@ -56,5 +61,46 @@ public class SqlServerUpsertFromSelectTest extends AbstractMutationTest {
                     ctx.rowCount(1);
                 }
         );
+    }
+
+    /**
+     * returning 取回的值必须就是库里改完后的最新值 —— 不只是「影响了几行」。
+     *
+     * <p>SqlServer 走 {@code MERGE … OUTPUT inserted.…}，一条语句既改库又回传。</p>
+     */
+    @Test
+    public void testReturningMatchesDatabase() {
+        BookStoreTable store = BookStoreTable.$;
+        BookStoreTable sourceRoot = new BookStoreTable();
+        JSqlClient sqlClient = getSqlClient(it -> it.setDialect(new SqlServerDialect()));
+        BookStoreTable source = sqlClient
+                .createBaseQuery(sourceRoot)
+                .where(sourceRoot.name().eq("MANNING"))
+                .select(sourceRoot)
+                .asBaseTable();
+        jdbc(NativeDatabases.SQLSERVER_DATA_SOURCE, true, con -> {
+            List<Integer> rows = sqlClient
+                    .createUpsert(store, source)
+                    .key(store.id(), source.id())
+                    .merge(store.version(), source.version(), store.version().plus(1))
+                    .forceNative()
+                    .returning(store.version())
+                    .execute(con);
+            Assertions.assertEquals(1, rows.size(), "应回传一行");
+            int inDb;
+            try (PreparedStatement ps = con.prepareStatement(
+                    "select VERSION from BOOK_STORE where NAME = ?")) {
+                ps.setString(1, "MANNING");
+                try (ResultSet rs = ps.executeQuery()) {
+                    Assertions.assertTrue(rs.next(), "MANNING 行应存在");
+                    inDb = rs.getInt(1);
+                }
+            }
+            Assertions.assertEquals(
+                    inDb,
+                    rows.get(0),
+                    "returning 取回的值必须是库里改完后的最新值"
+            );
+        });
     }
 }
