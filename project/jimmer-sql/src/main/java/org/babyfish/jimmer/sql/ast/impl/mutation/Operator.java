@@ -111,12 +111,7 @@ class Operator {
                 inheritanceInfo.getRootType() != type) {
             return insertJoined(batch, inheritanceInfo);
         }
-        insert(
-                batch,
-                ctx.path.getType(),
-                discriminatorProp(inheritanceInfo),
-                false
-        );
+        insert(batch, ctx.path.getType(), discriminatorProp(inheritanceInfo));
         return MutationRows.accepted(batch.entities());
     }
 
@@ -136,16 +131,11 @@ class Operator {
     }
 
     void insertJoinedRoot(Batch<DraftSpi> batch, InheritanceInfo inheritanceInfo) {
-        insert(
-                batch,
-                inheritanceInfo.getRootType(),
-                discriminatorProp(inheritanceInfo),
-                true
-        );
+        insert(batch, inheritanceInfo.getRootType(), discriminatorProp(inheritanceInfo));
     }
 
     void insertJoinedStage(Batch<DraftSpi> batch, ImmutableType tableType) {
-        insert(batch, tableType, null, true);
+        insert(batch, tableType, null);
     }
 
     int[] updateJoinedRootStage(
@@ -238,23 +228,23 @@ class Operator {
     private void insert(
             Batch<DraftSpi> batch,
             ImmutableType tableType,
-            @Nullable ImmutableProp discriminatorProp,
-            boolean allowIdOnly
+            @Nullable ImmutableProp discriminatorProp
     ) {
-        insert(batch, tableType, discriminatorProp, allowIdOnly, true);
+        insert(batch, tableType, discriminatorProp, true);
     }
 
     private void insert(
             Batch<DraftSpi> batch,
             ImmutableType tableType,
             @Nullable ImmutableProp discriminatorProp,
-            boolean allowIdOnly,
             boolean fireTrigger
     ) {
 
-        if (batch.entities().isEmpty() || (!allowIdOnly && batch.shape().isIdOnly())) {
+        if (batch.entities().isEmpty()) {
             return;
         }
+        // Reference-only objects have already been excluded by PreHandler.
+        // An insert can have only an ID column even when the object has backward associations.
         validate(batch.shape(), true, implicitKeyProps(null));
 
         JSqlClientImplementor sqlClient = ctx.options.getSqlClient();
@@ -489,11 +479,15 @@ class Operator {
         return inheritanceInfo.getDiscriminatorProp();
     }
 
-    private ImmutableProp discriminatorGuardProp(@Nullable InheritanceInfo inheritanceInfo, ImmutableType type) {
+    static @Nullable ImmutableProp discriminatorGuardProp(
+            SaveOptions options,
+            @Nullable InheritanceInfo inheritanceInfo,
+            ImmutableType type
+    ) {
         if (inheritanceInfo == null) {
             return null;
         }
-        TypeMatchMode resolvedMode = TypeMatchModes.resolve(type, ctx.options.getTypeMatchMode(type));
+        TypeMatchMode resolvedMode = TypeMatchModes.resolve(type, options.getTypeMatchMode(type));
         if (resolvedMode == TypeMatchMode.POLYMORPHIC) {
             if (inheritanceInfo.getRootType() == type) {
                 return null;
@@ -683,7 +677,7 @@ class Operator {
                 batch,
                 ctx.path.getType(),
                 typeChangeAllowed ? discriminatorProp(inheritanceInfo) : null,
-                typeChangeAllowed ? null : discriminatorGuardProp(inheritanceInfo, type),
+                typeChangeAllowed ? null : discriminatorGuardProp(ctx.options, inheritanceInfo, type),
                 typeChangeAllowed ? redundantSingleTableGetters(inheritanceInfo, type) : Collections.emptyList(),
                 ownerAcceptanceRequired,
                 false
@@ -970,11 +964,14 @@ class Operator {
     }
 
     private boolean isOptimisticLockActive(Shape rootShape) {
-        if (ctx.options.getUserOptimisticLock(ctx.path.getType()) != null) {
-            userLockOptimisticPredicate();
-            return true;
+        if (ctx.options.getOptimisticLockCondition(ctx.path.getType()) != null) {
+            return optimisticLockPredicate() != null || optimisticLockVersionGetter(rootShape) != null;
         }
-        return rootShape.getVersionGetter() != null;
+        return optimisticLockVersionGetter(rootShape) != null;
+    }
+
+    private @Nullable PropertyGetter optimisticLockVersionGetter(Shape shape) {
+        return ctx.options.getVersionMode() == VersionMode.ASSIGNMENT ? null : shape.getVersionGetter();
     }
 
     private boolean hasMissingTypeChangeRow(Batch<DraftSpi> rootBatch, Set<Object> acceptedIds) {
@@ -1033,7 +1030,7 @@ class Operator {
             );
         }
         if (!missingEntities.isEmpty()) {
-            insert(batchOf(batch, batch.shape(), missingEntities), tableType, null, true, false);
+            insert(batchOf(batch, batch.shape(), missingEntities), tableType, null, false);
         }
     }
 
@@ -1217,9 +1214,12 @@ class Operator {
                             "when id property is embeddable"
             );
         }
-        Predicate userOptimisticLockPredicate = userLockOptimisticPredicate();
-        PropertyGetter versionGetter = shape.getVersionGetter();
-        boolean hasOptimisticLock = userOptimisticLockPredicate != null || versionGetter != null;
+        Predicate optimisticLockPredicate = optimisticLockPredicate();
+        Predicate updateWherePredicate = ctx.updateWhereEnabled ?
+                ctx.updateWherePredicate :
+                null;
+        PropertyGetter versionGetter = optimisticLockVersionGetter(shape);
+        boolean hasOptimisticLock = optimisticLockPredicate != null || versionGetter != null;
         if (hasOptimisticLock && keyProps != null) {
             throw new IllegalArgumentException(
                     "Cannot update batch whose shape does not have id " +
@@ -1266,13 +1266,16 @@ class Operator {
             if (prop.isId()) {
                 continue;
             }
-            if (prop.isVersion() && userOptimisticLockPredicate == null) {
+            if (prop.isVersion() &&
+                    optimisticLockPredicate == null &&
+                    ctx.options.getVersionMode() == VersionMode.OPTIMISTIC_LOCK) {
                 continue;
             }
             if (!prop.isColumnDefinition()) {
                 continue;
             }
-            if (keyProps != null && keyProps.contains(prop)) {
+            if (keyProps != null && (keyProps.contains(prop) ||
+                    prop.isLogicalDeleted() && MutationKeys.activeStateKeyProp(shape.getType()) != null)) {
                 continue;
             }
             if (changedProps != null) {
@@ -1303,7 +1306,9 @@ class Operator {
                 }
             } else {
                 if (!forceAllRows) {
-                    fillIds(QueryReason.GET_ID_WHEN_UPDATE_NOTHING, originalKeyObjMap, batch);
+                    if (keyProps != null) {
+                        fillIds(QueryReason.GET_ID_WHEN_UPDATE_NOTHING, originalKeyObjMap, batch);
+                    }
                     return EMPTY_ROW_COUNTS;
                 }
                 fakeUpdate = true;
@@ -1316,6 +1321,7 @@ class Operator {
             }
         }
         MutationTrigger trigger = fireTrigger ? ctx.trigger : null;
+        ImmutableProp unchangedVersionProp = unchangedVersionProp(updatedGetters);
         EntityCollection<DraftSpi> entities = changedProps != null ?
                 new EntityList<>(batch.entities().size()) :
                 null;
@@ -1331,8 +1337,9 @@ class Operator {
                         originalKeyObjMap.getOrDefault(group, Collections.emptyMap()) :
                         Collections.emptyMap();
                 for (DraftSpi draft : batch.entities()) {
-                    ImmutableSpi oldRow = subMap.get(Keys.keyOf(draft, keyProps));
-                    if (hasCustomAssignments || isChanged(changedProps, oldRow, draft)) {
+                    ImmutableSpi oldRow = subMap.get(Keys.matchingKeyOf(draft, keyProps));
+                    restoreUnchangedVersion(draft, oldRow, unchangedVersionProp);
+                    if (hasCustomAssignments || fakeUpdate || isChanged(changedProps, oldRow, draft)) {
                         if (pendingTriggerData != null) {
                             pendingTriggerData.add(new Object[]{oldRow, draft});
                         }
@@ -1347,7 +1354,8 @@ class Operator {
                     ImmutableSpi oldRow = originalIdObjMap != null ?
                             originalIdObjMap.get(draft.__get(idPropId)) :
                             null;
-                    if (hasCustomAssignments || isChanged(changedProps, oldRow, draft) || hasOptimisticLock) {
+                    restoreUnchangedVersion(draft, oldRow, unchangedVersionProp);
+                    if (hasCustomAssignments || fakeUpdate || isChanged(changedProps, oldRow, draft) || hasOptimisticLock) {
                         if (pendingTriggerData != null) {
                             pendingTriggerData.add(new Object[]{oldRow, draft});
                         }
@@ -1374,7 +1382,8 @@ class Operator {
                 nullGetters,
                 null,
                 keyProps,
-                userOptimisticLockPredicate,
+                updateWherePredicate,
+                optimisticLockPredicate,
                 versionGetter,
                 fakeUpdate,
                 forceOneByOne
@@ -1398,7 +1407,8 @@ class Operator {
                     discriminatorGuardProp,
                     discriminatorGuardValue,
                     nullGetters,
-                    userOptimisticLockPredicate,
+                    updateWherePredicate,
+                    optimisticLockPredicate,
                     versionGetter,
                     fakeUpdate
             );
@@ -1413,7 +1423,7 @@ class Operator {
             );
             unloadCustomAssignmentTargets(entities, rowCounts, assignments);
         }
-        if (versionGetter != null || userOptimisticLockPredicate != null) {
+        if (versionGetter != null || optimisticLockPredicate != null) {
             int index = 0;
             for (DraftSpi row : entities) {
                 if (rowCounts[index++] == 0) {
@@ -1432,6 +1442,9 @@ class Operator {
     }
 
     private boolean isVersionUpdateRequired(@Nullable PropertyGetter versionGetter) {
+        if (ctx.options.getVersionMode() == VersionMode.ASSIGNMENT) {
+            return false;
+        }
         if (versionGetter != null) {
             return true;
         }
@@ -1461,6 +1474,15 @@ class Operator {
             Map<KeyMatcher.Group, Map<Object, ImmutableSpi>> originalKeyObjMap,
             Batch<DraftSpi> batch
     ) {
+        return fillIdsAndGetRowCounts(queryReason, originalKeyObjMap, batch, Collections.emptyList());
+    }
+
+    private int[] fillIdsAndGetRowCounts(
+            QueryReason queryReason,
+            Map<KeyMatcher.Group, Map<Object, ImmutableSpi>> originalKeyObjMap,
+            Batch<DraftSpi> batch,
+            List<ImmutableProp> resultProps
+    ) {
         KeyMatcher.Group group = batch.shape().group(
                 ctx.options.getKeyMatcher(ctx.path.getType())
         );
@@ -1477,6 +1499,9 @@ class Operator {
                     fetcher = fetcher.add(keyProp.getName());
                 }
             }
+            for (ImmutableProp prop : resultProps) {
+                fetcher = fetcher.add(prop.getName());
+            }
             keyMap = Rows.findMapByKeys(
                     ctx,
                     queryReason,
@@ -1488,10 +1513,19 @@ class Operator {
         PropId idPropId = ctx.path.getType().getIdProp().getId();
         int[] rowCounts = new int[batch.entities().size()];
         int index = 0;
-        for (DraftSpi draft : batch.entities()) {
-            ImmutableSpi row = subMap.get(Keys.keyOf(draft, keyProps));
+        for (EntityCollection.Item<DraftSpi> item : batch.entities().items()) {
+            ImmutableSpi row = subMap.get(Keys.matchingKeyOf(item.getEntity(), keyProps));
             if (row != null) {
-                draft.__set(idPropId, row.__get(idPropId));
+                for (DraftSpi draft : item.getOriginalEntities()) {
+                    draft.__set(idPropId, row.__get(idPropId));
+                    for (ImmutableProp prop : resultProps) {
+                        draft.__set(prop.getId(), row.__get(prop.getId()));
+                    }
+                    if (!resultProps.isEmpty()) {
+                        ctx.addSaveResultCoverage(draft, resultProps);
+                        ctx.addSaveResultCoverage(draft, keyProps);
+                    }
+                }
                 rowCounts[index] = 1;
             }
             index++;
@@ -1511,17 +1545,29 @@ class Operator {
                 (inheritanceInfo.getRootType() != type || typeChangeAllowed)) {
             return upsertJoined(batch, inheritanceInfo, ignoreUpdate);
         }
+        ImmutableProp discriminatorGuardProp = typeChangeAllowed ?
+                null :
+                discriminatorGuardProp(ctx.options, inheritanceInfo, type);
         int[] rowCounts = upsert(
                 batch,
                 ctx.path.getType(),
                 discriminatorProp(inheritanceInfo),
                 typeChangeAllowed,
-                typeChangeAllowed ? null : discriminatorGuardProp(inheritanceInfo, type),
+                discriminatorGuardProp,
                 typeChangeAllowed ? redundantSingleTableGetters(inheritanceInfo, type) : Collections.emptyList(),
                 ignoreUpdate,
-                false
+                ctx.options.isForceMatchedUpdate() && !ignoreUpdate
         );
         if (ownerAcceptanceRequired) {
+            // An unconditional upsert accepts every row. Some drivers can report 0 for a matched
+            // self-assignment, so the physical changed-row count is not an acceptance signal here.
+            if (!ignoreUpdate &&
+                    !ctx.updateWhereEnabled &&
+                    discriminatorGuardProp == null &&
+                    ctx.options.getOptimisticLockCondition(type) == null &&
+                    (ctx.options.getVersionMode() == VersionMode.ASSIGNMENT || batch.shape().getVersionGetter() == null)) {
+                return MutationRows.UNKNOWN;
+            }
             return MutationRows.accepted(acceptedOriginalEntities(batch, rowCounts));
         }
         return MutationRows.UNKNOWN;
@@ -1579,7 +1625,6 @@ class Operator {
                             missingRootBatch,
                             rootType,
                             discriminatorProp(inheritanceInfo),
-                            true,
                             false
                     );
                     collectIds(acceptedTypeChangeIds, missingRootBatch);
@@ -1652,7 +1697,7 @@ class Operator {
                         acceptedTypeChangeRows
                 );
             } else if (ignoreUpdate) {
-                insert(childBatch, tableType, null, true);
+                insert(childBatch, tableType, null);
             } else {
                 upsert(childBatch, tableType, null, false, null, Collections.emptyList(), false, false);
             }
@@ -1690,6 +1735,7 @@ class Operator {
                 null,
                 Collections.emptyList(),
                 SaveReturningUpdateCondition.joinedChildGuard(sqlClient, rootType, tableType, inheritanceInfo),
+                null,
                 null,
                 null,
                 null,
@@ -1809,15 +1855,28 @@ class Operator {
                 defaultGetters.add(getter);
             }
         }
+        // Matching is determined by the input shape, before a client generator supplies insert ids.
+        boolean matchByKey = batch.shape().getIdGetters().isEmpty() || ctx.options.isKeyBasedConflict(tableType);
+        boolean userGeneratedIds = false;
         SequenceIdGenerator sequenceIdGenerator = null;
         if (batch.shape().getIdGetters().isEmpty()) {
             IdGenerator idGenerator = sqlClient.getGeneratorContext().getIdGenerator(tableType);
-            if (idGenerator instanceof SequenceIdGenerator) {
+            if (idGenerator instanceof UserIdGenerator<?>) {
+                userGeneratedIds = true;
+                PropId idPropId = batch.shape().getType().getIdProp().getId();
+                for (EntityCollection.Item<DraftSpi> item : batch.entities().items()) {
+                    Object id = ((UserIdGenerator<?>) idGenerator).generate(batch.shape().getType().getJavaClass());
+                    for (DraftSpi draft : item.getOriginalEntities()) {
+                        draft.__set(idPropId, id);
+                    }
+                }
+                batch = batchOf(batch, batch.shape().withId(sqlClient));
+            } else if (idGenerator instanceof SequenceIdGenerator) {
                 sequenceIdGenerator = (SequenceIdGenerator) idGenerator;
             } else if (!(idGenerator instanceof IdentityIdGenerator)) {
                 ctx.throwIllegalIdGenerator(
                         "In order to upsert object without id, " +
-                                "the id generator must be IdentityGenerator or Sequence"
+                                "the id generator must be UserIdGenerator, IdentityIdGenerator or SequenceIdGenerator"
                 );
             }
         }
@@ -1825,7 +1884,8 @@ class Operator {
         List<ImmutableProp> conflictProps;
         List<PropertyGetter> conflictGetters;
         LogicalDeletedInfo conflictPredicate;
-        if (!batch.shape().getIdGetters().isEmpty()) {
+        boolean resolveIdByKey = !batch.shape().getIdGetters().isEmpty() && matchByKey;
+        if (!matchByKey) {
             conflictProps = Collections.singletonList(batch.shape().getType().getIdProp());
             conflictGetters = batch.shape().getIdGetters();
             conflictPredicate = null;
@@ -1835,7 +1895,8 @@ class Operator {
                     implicitKeyProps
             );
             LogicalDeletedInfo logicalDeletedInfo = batch.shape().getType().getLogicalDeletedInfo();
-            boolean filteredLogicalDeletedKey = isFilteredLogicalDeletedKey(batch.shape().getType());
+            boolean filteredLogicalDeletedKey =
+                    MutationKeys.logicalDeletedConflictPredicate(batch.shape().getType()) != null;
             conflictProps = MutationKeys.keyAndLogicalDeletedProps(batch.shape().getType(), keyProps);
             conflictGetters = new ArrayList<>();
             for (PropertyGetter getter : fullShape.getGetters()) {
@@ -1850,7 +1911,7 @@ class Operator {
         UpsertMask<?> upsertMask = ctx.options.getUpsertMask(tableType);
         List<PropertyGetter> insertedGetters = new ArrayList<>();
         for (PropertyGetter getter : batch.shape().getColumnDefinitionGetters()) {
-            if (getter.isInsertable(conflictProps, upsertMask)) {
+            if (getter.prop().isId() || getter.isInsertable(conflictProps, upsertMask)) {
                 insertedGetters.add(getter);
             }
         }
@@ -1863,21 +1924,25 @@ class Operator {
         List<PropertyGetter> updatedGetters = new ArrayList<>();
         if (!ignoreUpdate) {
             for (PropertyGetter getter : batch.shape().getColumnDefinitionGetters()) {
-                if (getter.isUpdatable(conflictProps, upsertMask)) {
+                if (!getter.prop().isId() && getter.isUpdatable(conflictProps, upsertMask)) {
                     updatedGetters.add(getter);
                 }
             }
         }
         List<SaveAssignment> assignments = SaveAssignments.of(ctx, batch.shape(), tableType, updatedGetters);
         if (!forceMatchedUpdate &&
+                !ctx.updateWhereEnabled &&
                 ctx.options.isIdOnlyAsReference(ctx.path.getProp()) &&
                 batch.shape().isIdOnly() &&
                 assignments.isEmpty()) {
             return EMPTY_ROW_COUNTS;
         }
 
-        Predicate userOptimisticLockPredicate = userLockOptimisticPredicate();
-        PropertyGetter versionGetter = batch.shape().getVersionGetter();
+        Predicate optimisticLockPredicate = optimisticLockPredicate();
+        Predicate updateWherePredicate = ctx.updateWhereEnabled ?
+                ctx.updateWherePredicate :
+                null;
+        PropertyGetter versionGetter = optimisticLockVersionGetter(batch.shape());
 
         SaveReturning returning = SaveReturning.forUpsert(
                 ctx,
@@ -1894,13 +1959,20 @@ class Operator {
                 conflictPredicate,
                 assignments,
                 ignoreUpdate,
-                userOptimisticLockPredicate,
+                updateWherePredicate,
+                optimisticLockPredicate,
                 versionGetter,
-                forceMatchedUpdate,
+                forceMatchedUpdate || updateWherePredicate != null,
                 forceOneByOne
         );
         if (returning != null) {
             int[] rowCounts = returning.executeUpsert(batch.entities());
+            if (userGeneratedIds) {
+                unloadRejectedGeneratedIds(batch, rowCounts);
+            }
+            if (!returning.returningProps.contains(batch.shape().getType().getVersionProp())) {
+                unloadUnchangedVersion(batch.entities(), updatedGetters);
+            }
             AffectedRows.add(ctx.affectedRowCountMap, tableType, rowCount(rowCounts));
             return rowCounts;
         }
@@ -1923,9 +1995,10 @@ class Operator {
                 conflictPredicate,
                 assignments,
                 ignoreUpdate,
-                userOptimisticLockPredicate,
+                updateWherePredicate,
+                optimisticLockPredicate,
                 versionGetter,
-                forceMatchedUpdate
+                forceMatchedUpdate || updateWherePredicate != null
         );
         sqlClient.getDialect().upsert(upsertContext);
         int[] rowCounts = executeAndGetRowCounts(
@@ -1937,8 +2010,94 @@ class Operator {
                 forceOneByOne
         );
         unloadCustomAssignmentTargets(batch.entities(), rowCounts, assignments);
+        if (!ignoreUpdate) {
+            unloadUnchangedVersion(batch.entities(), updatedGetters);
+        } else if (resolveIdByKey) {
+            // DO NOTHING reports only inserts as accepted, so their inserted version is known without a lookup.
+            for (PropertyGetter getter : defaultGetters) {
+                if (getter.prop().isVersion()) {
+                    int index = 0;
+                    for (EntityCollection.Item<DraftSpi> item : batch.entities().items()) {
+                        if (rowCounts[index++] != 0) {
+                            for (DraftSpi draft : item.getOriginalEntities()) {
+                                draft.__set(getter.prop().getId(), getter.metadata().getDefaultValue());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (resolveIdByKey && !ignoreUpdate) {
+            Batch<DraftSpi> acceptedBatch = updateWherePredicate != null || optimisticLockPredicate != null ||
+                    versionGetter != null || discriminatorGuardProp != null ?
+                    batchOf(batch, batch.shape(), acceptedOriginalEntities(batch, rowCounts)) : batch;
+            if (!acceptedBatch.entities().isEmpty()) {
+                fillIdsAndGetRowCounts(
+                        QueryReason.EXPLICIT_CONFLICT_TARGET,
+                        null,
+                        acceptedBatch,
+                        SaveResultMaterializer.keyLookupProps(ctx, acceptedBatch)
+                );
+            }
+        }
+        if (userGeneratedIds && (ignoreUpdate || updateWherePredicate != null || optimisticLockPredicate != null ||
+                versionGetter != null || discriminatorGuardProp != null)) {
+            unloadRejectedGeneratedIds(batch, rowCounts);
+        }
         AffectedRows.add(ctx.affectedRowCountMap, tableType, rowCount(rowCounts));
         return rowCounts;
+    }
+
+    private static void unloadRejectedGeneratedIds(Batch<DraftSpi> batch, int[] rowCounts) {
+        PropId idPropId = batch.shape().getType().getIdProp().getId();
+        int index = 0;
+        for (EntityCollection.Item<DraftSpi> item : batch.entities().items()) {
+            if (rowCounts[index++] == 0) {
+                for (DraftSpi draft : item.getOriginalEntities()) {
+                    draft.__unload(idPropId);
+                }
+            }
+        }
+    }
+
+    private @Nullable ImmutableProp unchangedVersionProp(List<PropertyGetter> updatedGetters) {
+        if (ctx.options.getVersionMode() != VersionMode.ASSIGNMENT) {
+            return null;
+        }
+        ImmutableProp versionProp = ctx.path.getType().getVersionProp();
+        if (versionProp == null) {
+            return null;
+        }
+        for (PropertyGetter getter : updatedGetters) {
+            if (getter.prop().toOriginal() == versionProp.toOriginal()) {
+                return null;
+            }
+        }
+        return versionProp;
+    }
+
+    private static void restoreUnchangedVersion(
+            DraftSpi draft,
+            @Nullable ImmutableSpi oldRow,
+            @Nullable ImmutableProp versionProp
+    ) {
+        if (versionProp != null && oldRow != null && oldRow.__isLoaded(versionProp.getId())) {
+            draft.__set(versionProp.getId(), oldRow.__get(versionProp.getId()));
+        }
+    }
+
+    private void unloadUnchangedVersion(
+            EntityCollection<DraftSpi> entities,
+            List<PropertyGetter> updatedGetters
+    ) {
+        ImmutableProp versionProp = unchangedVersionProp(updatedGetters);
+        if (versionProp == null) {
+            return;
+        }
+        PropId versionPropId = versionProp.getId();
+        for (DraftSpi draft : entities) {
+            draft.__unload(versionPropId);
+        }
     }
 
     private static void unloadCustomAssignmentTargets(
@@ -2158,20 +2317,16 @@ class Operator {
         }
     }
 
-    private boolean isFilteredLogicalDeletedKey(ImmutableType type) {
-        LogicalDeletedInfo logicalDeletedInfo = type.getLogicalDeletedInfo();
-        return logicalDeletedInfo != null && logicalDeletedInfo.getType() == boolean.class;
-    }
-
     private void validate(Shape shape, boolean insertOnly) {
         validate(shape, insertOnly, Collections.emptySet());
     }
 
     private void validate(Shape shape, boolean insertOnly, Collection<ImmutableProp> implicitKeyProps) {
-        Set<ImmutableProp> keyProps = shape.keyProps(
-                ctx.options.getKeyMatcher(shape.getType()),
-                implicitKeyProps
-        );
+        // An explicit id conflict does not use partially supplied natural keys.
+        Set<ImmutableProp> keyProps = ctx.options.isExactConflictTargetRequired(shape.getType()) &&
+                !ctx.options.isKeyBasedConflict(shape.getType()) && !shape.getIdGetters().isEmpty() ?
+                Collections.emptySet() :
+                shape.keyProps(ctx.options.getKeyMatcher(shape.getType()), implicitKeyProps);
         if (!insertOnly) {
             if (shape.isWild(keyProps)) {
                 ctx.throwNeitherIdNorKey(shape.getType(), keyProps);
@@ -2204,11 +2359,11 @@ class Operator {
     }
 
     @SuppressWarnings("unchecked")
-    private Predicate userLockOptimisticPredicate() {
+    private @Nullable Predicate optimisticLockPredicate() {
 
-        UserOptimisticLock<Object, Table<Object>> userOptimisticLock =
-                (UserOptimisticLock<Object, Table<Object>>) ctx.options.getUserOptimisticLock(ctx.path.getType());
-        if (userOptimisticLock == null) {
+        UpdateCondition<Object, Table<Object>> optimisticLockCondition =
+                (UpdateCondition<Object, Table<Object>>) ctx.options.getOptimisticLockCondition(ctx.path.getType());
+        if (optimisticLockCondition == null) {
             return null;
         }
         MutableRootQueryImpl<?> fakeQuery = new MutableRootQueryImpl<>(
@@ -2226,15 +2381,17 @@ class Operator {
         } else {
             table = ((TableProxy<?>) table).__disableJoin(GENERAL_OPTIMISTIC_DISABLED_JOIN_REASON);
         }
-        Predicate predicate = userOptimisticLock.predicate(
+        Predicate predicate = optimisticLockCondition.predicate(
                 (Table<Object>) table,
                 ValueExpressionFactories.<Object>of()
         );
-        validateUserOptimisticLockPredicate(predicate);
+        if (predicate != null) {
+            validateOptimisticLockCondition(predicate);
+        }
         return predicate;
     }
 
-    private void validateUserOptimisticLockPredicate(Predicate predicate) {
+    private void validateOptimisticLockCondition(Predicate predicate) {
         InheritanceInfo inheritanceInfo = ctx.path.getType().getInheritanceInfo();
         if (inheritanceInfo == null || inheritanceInfo.getStrategy() != InheritanceType.JOINED) {
             return;
@@ -2507,7 +2664,7 @@ class Operator {
             }
         }
 
-        PropertyGetter versionGetter = shape.getVersionGetter();
+        PropertyGetter versionGetter = optimisticLockVersionGetter(shape);
         if (updatable && versionGetter != null) {
             PropId versionPropId = versionGetter.prop().getId();
             Integer version = (Integer) item.getEntity().__get(versionPropId);
@@ -2717,7 +2874,9 @@ class Operator {
 
         private final List<PropertyGetter> nullGetters;
 
-        private final Predicate userOptimisticLockPredicate;
+        private final Predicate optimisticLockPredicate;
+
+        private final Predicate updateWherePredicate;
 
         private final PropertyGetter versionGetter;
 
@@ -2734,7 +2893,8 @@ class Operator {
                 @Nullable ImmutableProp discriminatorGuardProp,
                 @Nullable Object discriminatorGuardValue,
                 List<PropertyGetter> nullGetters,
-                Predicate userOptimisticLockPredicate,
+                Predicate updateWherePredicate,
+                Predicate optimisticLockPredicate,
                 PropertyGetter versionGetter,
                 boolean fakeUpdate
         ) {
@@ -2762,7 +2922,8 @@ class Operator {
             this.discriminatorGuardValue = discriminatorGuardValue;
             // 🚩 剔除已被赋值语句覆盖的冗余列 —— 同一列只能 SET 一次
             this.nullGetters = excludeAssignedGetters(nullGetters, assignments);
-            this.userOptimisticLockPredicate = userOptimisticLockPredicate;
+            this.updateWherePredicate = updateWherePredicate;
+            this.optimisticLockPredicate = optimisticLockPredicate;
             this.versionGetter = versionGetter;
             this.fakeUpdate = fakeUpdate;
         }
@@ -2856,7 +3017,8 @@ class Operator {
             PropertyGetter actualVersionGetter = versionGetter;
             if (actualVersionGetter == null) {
                 ImmutableProp versionProp = ctx.path.getType().getVersionProp();
-                if (versionProp != null &&
+                if (ctx.options.getVersionMode() == VersionMode.OPTIMISTIC_LOCK &&
+                        versionProp != null &&
                         ctx.options.getUnloadedVersionBehavior(ctx.path.getType()) == UnloadedVersionBehavior.INCREASE
                 ) {
                     actualVersionGetter = PropertyGetter
@@ -2887,7 +3049,7 @@ class Operator {
         public Dialect.UpdateContext appendPredicates() {
             if (keyProps != null) {
                 Map<ImmutableProp, List<PropertyGetter>> getterMap = shape.getGetterMap();
-                for (ImmutableProp keyProp : keyProps) {
+                for (ImmutableProp keyProp : MutationKeys.matchingKeyProps(shape.getType(), keyProps)) {
                     List<PropertyGetter> getters = getterMap.get(keyProp);
                     if (getters == null) {
                         getters = PropertyGetter.propertyGetters(ctx.options.getSqlClient(), keyProp);
@@ -2917,10 +3079,18 @@ class Operator {
                         .sql(" = ")
                         .variable(versionGetter);
             }
-            if (userOptimisticLockPredicate != null) {
+            if (updateWherePredicate != null) {
                 builder.separator();
                 AbstractExpression.renderChild(
-                        (Ast) userOptimisticLockPredicate,
+                        (Ast) updateWherePredicate,
+                        ExpressionPrecedences.AND,
+                        builder
+                );
+            }
+            if (optimisticLockPredicate != null) {
+                builder.separator();
+                AbstractExpression.renderChild(
+                        (Ast) optimisticLockPredicate,
                         ExpressionPrecedences.AND,
                         builder
                 );
@@ -2980,7 +3150,9 @@ class Operator {
 
         private final boolean fakeUpdate;
 
-        private final Predicate userOptimisticLockPredicate;
+        private final Predicate optimisticLockPredicate;
+
+        private final Predicate updateWherePredicate;
 
         private final PropertyGetter versionGetter;
 
@@ -3000,7 +3172,8 @@ class Operator {
                 LogicalDeletedInfo conflictPredicate,
                 List<SaveAssignment> assignments,
                 boolean updateIgnored,
-                Predicate userOptimisticLockPredicate,
+                Predicate updateWherePredicate,
+                Predicate optimisticLockPredicate,
                 PropertyGetter versionGetter,
                 boolean fakeUpdate
         ) {
@@ -3008,7 +3181,7 @@ class Operator {
                 throw new IllegalArgumentException("Generated id prop cannot be embeddable");
             }
             if (generatedIdProp != null && (
-                    userOptimisticLockPredicate != null || versionGetter != null)
+                    optimisticLockPredicate != null || versionGetter != null)
             ) {
                 throw new IllegalArgumentException(
                         "Optimistic lock is not support by upsert statement which can generate id"
@@ -3038,7 +3211,8 @@ class Operator {
             this.conflictPredicate = conflictPredicate;
             this.updateIgnored = updateIgnored;
             this.fakeUpdate = fakeUpdate;
-            this.userOptimisticLockPredicate = userOptimisticLockPredicate;
+            this.updateWherePredicate = updateWherePredicate;
+            this.optimisticLockPredicate = optimisticLockPredicate;
             this.versionGetter = versionGetter;
         }
 
@@ -3052,7 +3226,8 @@ class Operator {
 
         @Override
         public boolean hasUpdateCondition() {
-            return userOptimisticLockPredicate != null ||
+            return optimisticLockPredicate != null ||
+                    updateWherePredicate != null ||
                     versionGetter != null ||
                     discriminatorGuardGetter != null;
         }
@@ -3317,12 +3492,30 @@ class Operator {
                 String sourceSuffix
         ) {
             boolean hasPrevious = false;
-            if (userOptimisticLockPredicate != null) {
+            if (updateWherePredicate != null) {
                 builder.pushValueGetterRender(targetPrefix, targetSuffix);
-                builder.pushSaveInputValueRender(null, "");
+                builder.pushSaveInputValueRender(sourcePrefix, sourceSuffix);
                 try {
                     AbstractExpression.renderChild(
-                            (Ast) userOptimisticLockPredicate,
+                            (Ast) updateWherePredicate,
+                            ExpressionPrecedences.AND,
+                            builder
+                    );
+                } finally {
+                    builder.popSaveInputValueRender();
+                    builder.popValueGetterRender();
+                }
+                hasPrevious = true;
+            }
+            if (optimisticLockPredicate != null) {
+                if (hasPrevious) {
+                    builder.sql(" and ");
+                }
+                builder.pushValueGetterRender(targetPrefix, targetSuffix);
+                builder.pushSaveInputValueRender(sourcePrefix, sourceSuffix);
+                try {
+                    AbstractExpression.renderChild(
+                            (Ast) optimisticLockPredicate,
                             ExpressionPrecedences.AND,
                             builder
                     );
@@ -3393,7 +3586,8 @@ class Operator {
             PropertyGetter getter = assignment.target;
             if (assignment.value == null &&
                     getter.metadata().getValueProp().isVersion() &&
-                    ctx.options.getUserOptimisticLock(ctx.path.getType()) == null) {
+                    ctx.options.getVersionMode() == VersionMode.OPTIMISTIC_LOCK &&
+                    ctx.options.getOptimisticLockCondition(ctx.path.getType()) == null) {
                 builder.sql(inputPrefix)
                         .sql(getter)
                         .sql(inputSuffix)

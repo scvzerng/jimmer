@@ -72,7 +72,7 @@ interface SaveReturningUpdateCondition {
         return new LogicalDeletedGuard(logicalDeletedInfo);
     }
 
-    static @Nullable SaveReturningUpdateCondition userOptimisticLock(
+    static @Nullable SaveReturningUpdateCondition fromPredicate(
             JSqlClientImplementor sqlClient,
             Predicate predicate
     ) {
@@ -86,14 +86,14 @@ interface SaveReturningUpdateCondition {
                     @Nullable ImmutableProp prop,
                     boolean rawId
             ) {
-                if (prop == null || singleColumnGetter(sqlClient, prop) == null) {
+                if (prop == null || SaveExpressionUtils.singleColumnGetter(sqlClient, prop) == null) {
                     valid[0] = false;
                 }
             }
 
             @Override
             public void visitSaveInputValue(ImmutableProp prop) {
-                PropertyGetter getter = singleColumnGetter(sqlClient, prop);
+                PropertyGetter getter = SaveExpressionUtils.singleColumnGetter(sqlClient, prop);
                 if (getter == null) {
                     valid[0] = false;
                 } else if (!containsProp(newValueGetters, getter.prop())) {
@@ -104,18 +104,7 @@ interface SaveReturningUpdateCondition {
         if (!valid[0]) {
             return null;
         }
-        return new UserOptimisticLock(predicate, newValueGetters);
-    }
-
-    static @Nullable PropertyGetter singleColumnGetter(
-            JSqlClientImplementor sqlClient,
-            ImmutableProp prop
-    ) {
-        List<PropertyGetter> getters = PropertyGetter.propertyGetters(sqlClient, prop);
-        if (getters.size() != 1 || getters.get(0).metadata().getColumnName() == null) {
-            return null;
-        }
-        return getters.get(0);
+        return new PredicateCondition(predicate, newValueGetters);
     }
 
     static boolean containsProp(List<PropertyGetter> getters, ImmutableProp prop) {
@@ -284,13 +273,13 @@ interface SaveReturningUpdateCondition {
         }
     }
 
-    class UserOptimisticLock implements SaveReturningUpdateCondition {
+    class PredicateCondition implements SaveReturningUpdateCondition {
 
         private final Predicate predicate;
 
         private final List<PropertyGetter> newValueGetters;
 
-        private UserOptimisticLock(Predicate predicate, List<PropertyGetter> newValueGetters) {
+        private PredicateCondition(Predicate predicate, List<PropertyGetter> newValueGetters) {
             this.predicate = predicate;
             this.newValueGetters = newValueGetters;
         }

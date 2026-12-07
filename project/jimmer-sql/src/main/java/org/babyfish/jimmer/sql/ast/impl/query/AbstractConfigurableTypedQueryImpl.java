@@ -7,6 +7,7 @@ import org.babyfish.jimmer.sql.ast.impl.AstContext;
 import org.babyfish.jimmer.sql.ast.impl.AstVisitor;
 import org.babyfish.jimmer.sql.ast.impl.base.BaseSelectionAliasRender;
 import org.babyfish.jimmer.sql.ast.impl.base.BaseTableImplementor;
+import org.babyfish.jimmer.sql.ast.impl.base.BaseTableOwner;
 import org.babyfish.jimmer.sql.ast.impl.render.AbstractSqlBuilder;
 import org.babyfish.jimmer.sql.ast.impl.table.*;
 import org.babyfish.jimmer.sql.ast.table.Table;
@@ -29,7 +30,7 @@ import java.util.Objects;
 
 abstract class AbstractConfigurableTypedQueryImpl implements TypedQueryImplementor {
 
-    private final TypedQueryData data;
+    private TypedQueryData data;
 
     private AbstractMutableQueryImpl mutableQuery;
 
@@ -90,7 +91,10 @@ abstract class AbstractConfigurableTypedQueryImpl implements TypedQueryImplement
                 for (Selection<?> selection : data.selections) {
                     acceptSelection(selection, visitor);
                 }
-                visitBaseTable(mutableQuery.getTableLikeImplementor(), visitor);
+                TableLikeImplementor<?> tableLikeImplementor = mutableQuery.getTableLikeImplementor();
+                if (tableLikeImplementor != null) {
+                    visitBaseTable(tableLikeImplementor, visitor);
+                }
             }
         } finally {
             astContext.popStatement();
@@ -98,6 +102,14 @@ abstract class AbstractConfigurableTypedQueryImpl implements TypedQueryImplement
     }
 
     private void acceptSelection(Selection<?> selection, AstVisitor visitor) {
+        if (this instanceof ConfigurableBaseQueryImpl<?> &&
+                visitor instanceof TableUsageCollector &&
+                selection instanceof Table<?> &&
+                BaseTableOwner.of((Table<?>) selection) != null &&
+                !data.distinct && !((ConfigurableBaseQueryImpl<?>) this).isFullTableSelectionRequired()) {
+            // Consumers propagate their required fields through an exported entity table.
+            return;
+        }
         AstContext astContext = visitor.getAstContext();
         Ast.from(selection, astContext).accept(visitor);
         TableSelection tableSelection = null;
@@ -257,13 +269,27 @@ abstract class AbstractConfigurableTypedQueryImpl implements TypedQueryImplement
 
     @Override
     public boolean hasVirtualPredicate() {
-        return mutableQuery.hasVirtualPredicate();
+        return mutableQuery.hasVirtualPredicate() || data.hasVirtualPredicate();
     }
 
     @Override
     public Ast resolveVirtualPredicate(AstContext ctx) {
-        mutableQuery = ctx.resolveVirtualPredicate(mutableQuery);
+        mutableQuery.resolveVirtualPredicate(ctx);
+        ctx.pushStatement(mutableQuery);
+        try {
+            data = data.resolveVirtualPredicate(ctx);
+        } finally {
+            ctx.popStatement();
+        }
         return this;
+    }
+
+    final void applyVirtualPredicates(AstContext ctx) {
+        int modCount = -1;
+        while (modCount != ctx.modCount()) {
+            modCount = ctx.modCount();
+            resolveVirtualPredicate(ctx);
+        }
     }
 
     private void renderWithoutPaging(

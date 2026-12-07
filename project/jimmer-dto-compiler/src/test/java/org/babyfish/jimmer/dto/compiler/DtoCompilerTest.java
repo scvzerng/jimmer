@@ -1121,6 +1121,52 @@ public class DtoCompilerTest {
     }
 
     @Test
+    public void testAnnotationPositionalValues() {
+        List<DtoType<BaseType, BaseProp>> dtoTypes = MyDtoCompiler.book(
+                "import org.example.{A, N}\n" +
+                        "@A(10, 20, label = \"x\", nested = N(30, 40))\nBook { name }"
+        );
+        Anno anno = dtoTypes.get(0).getAnnotations().get(0);
+        Assertions.assertEquals("[10, 20]", anno.getValueMap().get("value").toString());
+        Assertions.assertEquals("\"x\"", anno.getValueMap().get("label").toString());
+        Anno nested = ((Anno.AnnoValue) anno.getValueMap().get("nested")).anno;
+        Assertions.assertEquals("[30, 40]", nested.getValueMap().get("value").toString());
+        Assertions.assertEquals(3, anno.getValueMap().size());
+    }
+
+    @Test
+    public void testEmptyAnnotationArrays() {
+        List<DtoType<BaseType, BaseProp>> dtoTypes = MyDtoCompiler.book(
+                "import org.example.A\n@A({}, other = [])\nBook { name }"
+        );
+        Anno anno = dtoTypes.get(0).getAnnotations().get(0);
+        Assertions.assertTrue(((Anno.ArrayValue) anno.getValueMap().get("value")).elements.isEmpty());
+        Assertions.assertTrue(((Anno.ArrayValue) anno.getValueMap().get("other")).elements.isEmpty());
+    }
+
+    @Test
+    public void testIllegalAnnotationPositionalValues() {
+        for (String args : Arrays.asList("10, value = 20", "10, 20, value = 30")) {
+            DtoAstException ex = Assertions.assertThrows(
+                    DtoAstException.class,
+                    () -> MyDtoCompiler.book("import org.example.A\n@A(" + args + ")\nBook { name }")
+            );
+            Assertions.assertTrue(ex.getMessage().contains("Duplicated annotation argument \"value\""), ex.getMessage());
+        }
+        for (String args : Arrays.asList("{10, 20}, 30", "10, [20, 30]")) {
+            DtoAstException ex = Assertions.assertThrows(
+                    DtoAstException.class,
+                    () -> MyDtoCompiler.book("import org.example.A\n@A(" + args + ")\nBook { name }")
+            );
+            Assertions.assertTrue(ex.getMessage().contains("Cannot mix an array and positional annotation values"), ex.getMessage());
+        }
+        Assertions.assertThrows(
+                DtoAstException.class,
+                () -> MyDtoCompiler.book("import org.example.A\n@A(label = \"x\", 10)\nBook { name }")
+        );
+    }
+
+    @Test
     public void testAnnotation() {
         List<DtoType<BaseType, BaseProp>> dtoTypes = MyDtoCompiler.book(
                 "import org.framework.annotations.{A, B, C, D}\n" +
@@ -1444,6 +1490,34 @@ public class DtoCompilerTest {
     }
 
     @Test
+    public void testConfigOnIdAndFlatFunctionsIsRejected() {
+        List<String> configs = Arrays.asList(
+                "!where(name = '')",
+                "!orderBy(name)",
+                "!filter(org.example.NodeFilter)",
+                "!recursion(org.example.NodeRecursion)",
+                "!fetchType(JOIN_ALWAYS)",
+                "!limit(2)",
+                "!batch(10)",
+                "!depth(2)"
+        );
+        for (String prop : Arrays.asList("id(parent)", "id(childNodes) as childIds", "flat(parent) { name as parentName }")) {
+            String function = prop.substring(0, prop.indexOf('('));
+            for (String config : configs) {
+                String code = "TreeNodeView {\n    " + config + " " + prop + "\n}";
+                DtoAstException ex = Assertions.assertThrows(DtoAstException.class, () -> MyDtoCompiler.treeNode(code), code);
+                Assertions.assertEquals(
+                        "file:/User/test/TreeNode.dto:2 : Configuration cannot be applied to properties produced by the \"" +
+                                function + "\" function\n" +
+                                "    " + config + " " + prop + "\n" +
+                                "    ^",
+                        ex.getMessage()
+                );
+            }
+        }
+    }
+
+    @Test
     public void testConfig() {
         List<DtoType<BaseType, BaseProp>> dtoTypes = MyDtoCompiler.book(
                 "BookView {\n" +
@@ -1487,6 +1561,19 @@ public class DtoCompilerTest {
     }
 
     @Test
+    public void testBatchConfigOnReferenceProperty() {
+        DtoProp<BaseType, BaseProp> storeProp = MyDtoCompiler.book(
+                "BookView {\n" +
+                        "    !batch(10)\n" +
+                        "    store { id }\n" +
+                        "}\n"
+        ).get(0).getDtoProps().get(0);
+        Assertions.assertTrue(storeProp.getBaseProp().isAssociation(true));
+        Assertions.assertFalse(storeProp.getBaseProp().isList());
+        Assertions.assertEquals(10, storeProp.getConfig().getBatch());
+    }
+
+    @Test
     public void testBatchConfigOnScalarProperty() {
         DtoAstException ex = Assertions.assertThrows(DtoAstException.class, () -> {
             MyDtoCompiler.book(
@@ -1497,8 +1584,8 @@ public class DtoCompilerTest {
             );
         });
         Assertions.assertEquals(
-                "file:/User/test/Book.dto:2 : Cannot be specify \"!batch\" when the property is not associated list\n" + 
-                "    !batch(10)\n" + 
+                "file:/User/test/Book.dto:2 : Cannot be specify \"!batch\" when the property is not association\n" +
+                "    !batch(10)\n" +
                 "    ^",
                 ex.getMessage()
         );
@@ -1657,6 +1744,43 @@ public class DtoCompilerTest {
                         "                  ^",
                 ex.getMessage()
         );
+    }
+
+    @Test
+    public void testIdViewListIsRejectedInFetcherConfigPaths() {
+        BaseProp peers = new BasePropImpl("peers", () -> MyDtoCompiler.BOOK_TYPE, false, true);
+        BaseType childType = new BaseTypeImpl(
+                "org.babyfish.jimmer.sql.model.ConfigChild",
+                new BasePropImpl("id"),
+                new BasePropImpl("peerIds", null, false, true) {
+                    @Override
+                    public BaseProp getIdViewBaseProp() {
+                        return peers;
+                    }
+                }
+        );
+        BaseType parentType = new BaseTypeImpl(
+                "org.babyfish.jimmer.sql.model.ConfigParent",
+                new BasePropImpl("children", () -> childType, false, true)
+        );
+        for (String config : Arrays.asList(
+                "!where(peerIds = 10)",
+                "!where(peerIds is null)",
+                "!orderBy(peerIds)",
+                "!orderBy(peerIds.name)"
+        )) {
+            String code = "ParentView {\n    " + config + " children { id }\n}";
+            DtoAstException ex = Assertions.assertThrows(
+                    DtoAstException.class,
+                    () -> MyDtoCompiler.compiler("ConfigParent.dto", code).compile(parentType)
+            );
+            Assertions.assertEquals(2, ex.getLineNumber());
+            Assertions.assertEquals(config.indexOf('(') + 5, ex.getColNumber());
+            Assertions.assertTrue(ex.getMessage().contains(
+                    "The property \"entity::peerIds\" is an id-view list and cannot be used " +
+                            "because join is forbidden by fetcher field predicate"
+            ));
+        }
     }
 
     @Test
@@ -2207,6 +2331,73 @@ public class DtoCompilerTest {
     }
 
     @Test
+    public void testUserPropConflictsWithMacroAlias() {
+        for (boolean nested : new boolean[] {false, true}) {
+            for (boolean aliasGroup : new boolean[] {false, true}) {
+                for (boolean userPropFirst : new boolean[] {false, true}) {
+                    String indent = nested ? "        " : "    ";
+                    String alias = aliasGroup ? "nameFile" : "name";
+                    String userProp = indent + alias + ": Int\n";
+                    String macro = aliasGroup ?
+                            indent + "as($ -> file) {\n" + indent + "    #allScalars\n" + indent + "}\n" :
+                            indent + "#allScalars\n";
+                    String code = "input StoreInput {\n" +
+                            (nested ? "    books {\n" : "") +
+                            (userPropFirst ? userProp + macro : macro + userProp) +
+                            (nested ? "    }\n" : "") +
+                            "}";
+                    int line = (int) code.substring(0, code.indexOf(userProp)).chars().filter(c -> c == '\n').count() + 1;
+                    DtoAstException ex = Assertions.assertThrows(
+                            DtoAstException.class,
+                            () -> MyDtoCompiler.bookStore(code),
+                            code
+                    );
+                    Assertions.assertEquals(line, ex.getLineNumber(), code);
+                    Assertions.assertEquals(indent.length(), ex.getColNumber(), code);
+                    Assertions.assertEquals(
+                            "file:/User/test/BookStore.dto:" + line + " : Duplicated property alias \"" + alias + "\"\n" +
+                                    userProp + indent + "^",
+                            ex.getMessage(),
+                            code
+                    );
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testExplicitPropOverridesMacroAlias() {
+        for (boolean nested : new boolean[] {false, true}) {
+            for (boolean aliasGroup : new boolean[] {false, true}) {
+                for (boolean explicitPropFirst : new boolean[] {false, true}) {
+                    String indent = nested ? "        " : "    ";
+                    String alias = aliasGroup ? "nameFile" : "name";
+                    String explicitProp = indent + "name?" + (aliasGroup ? " as nameFile" : "") + "\n";
+                    String macro = aliasGroup ?
+                            indent + "as($ -> file) {\n" + indent + "    #allScalars\n" + indent + "}\n" :
+                            indent + "#allScalars\n";
+                    String code = "input StoreInput {\n" +
+                            (nested ? "    books {\n" : "") +
+                            (explicitPropFirst ? explicitProp + macro : macro + explicitProp) +
+                            (nested ? "    }\n" : "") +
+                            "}";
+                    DtoType<BaseType, BaseProp> type = MyDtoCompiler.bookStore(code).get(0);
+                    if (nested) {
+                        type = ((DtoProp<BaseType, BaseProp>) type.getProps().get(0)).getTargetType();
+                    }
+                    List<AbstractProp> props = type.getProps().stream()
+                            .filter(prop -> alias.equals(prop.getAlias()))
+                            .collect(Collectors.toList());
+                    Assertions.assertEquals(1, props.size(), code);
+                    Assertions.assertTrue(props.get(0) instanceof DtoProp<?, ?>, code);
+                    Assertions.assertTrue(props.get(0).isNullable(), code);
+                    Assertions.assertEquals("name", ((DtoProp<?, ?>) props.get(0)).getBaseProp().getName(), code);
+                }
+            }
+        }
+    }
+
+    @Test
     public void testReferenceTwice() {
         DtoAstException ex = Assertions.assertThrows(DtoAstException.class, () -> {
             MyDtoCompiler.book(
@@ -2669,6 +2860,67 @@ public class DtoCompilerTest {
         DtoTypeRef<BaseType, BaseProp> ref = dtoTypes.get(0).getDtoProps().get(1).getTargetTypeRef();
         Assertions.assertSame(dtoTypes.get(1), ref.getSourceType());
         Assertions.assertEquals(DtoTypeKind.SPECIFICATION, ref.getTypeInfo().getKind());
+    }
+
+    @Test
+    public void testReusableEmbeddedInput() {
+        List<DtoType<BaseType, BaseProp>> dtoTypes = embeddedInputs("input ContactInput { #allScalars }");
+        DtoTypeLinker.link(dtoTypes);
+        Assertions.assertSame(dtoTypes.get(1), dtoTypes.get(0).getDtoProps().get(0).getTargetTypeRef().getSourceType());
+    }
+
+    @Test
+    public void testIllegalReusableEmbeddedInputKind() {
+        List<DtoType<BaseType, BaseProp>> dtoTypes = embeddedInputs("ContactInput { #allScalars }");
+        DtoAstException ex = Assertions.assertThrows(DtoAstException.class, () -> DtoTypeLinker.link(dtoTypes));
+        Assertions.assertTrue(ex.getMessage().contains("Reusable input property requires an input DTO"));
+    }
+
+    @Test
+    public void testIllegalReusableEmbeddedBaseType() {
+        List<DtoType<BaseType, BaseProp>> dtoTypes = embeddedInputs("input ContactInput { #allScalars }");
+        List<DtoType<BaseType, BaseProp>> wrongTypes = MyDtoCompiler.book("input ContactInput { name }");
+        DtoAstException ex = Assertions.assertThrows(
+                DtoAstException.class,
+                () -> DtoTypeLinker.link(Arrays.asList(dtoTypes.get(0), wrongTypes.get(0)))
+        );
+        Assertions.assertTrue(ex.getMessage().contains("does not match the reusable DTO"));
+    }
+
+    @Test
+    public void testIllegalReusableScalarProperty() {
+        DtoAstException ex = Assertions.assertThrows(
+                DtoAstException.class,
+                () -> MyDtoCompiler.book("input BookInput { name -> NameInput }")
+        );
+        Assertions.assertTrue(ex.getMessage().contains(
+                "reusable DTO type can only be specified for an association or embedded property"
+        ));
+    }
+
+    private static List<DtoType<BaseType, BaseProp>> embeddedInputs(String contactDto) {
+        BaseType contactType = new BaseTypeImpl("org.babyfish.jimmer.sql.model.Contact", new BasePropImpl("name")) {
+            @Override
+            public boolean isEntity() {
+                return false;
+            }
+        };
+        BaseProp contactProp = new BasePropImpl("contact", () -> contactType, false, false) {
+            @Override
+            public boolean isAssociation(boolean entityLevel) {
+                return !entityLevel;
+            }
+
+            @Override
+            public boolean isEmbedded() {
+                return true;
+            }
+        };
+        BaseType recordType = new BaseTypeImpl("org.babyfish.jimmer.sql.model.ContactRecord", contactProp);
+        List<DtoType<BaseType, BaseProp>> dtoTypes = new ArrayList<>();
+        dtoTypes.addAll(MyDtoCompiler.compiler("ContactRecord.dto", "input RecordInput { contact -> ContactInput }").compile(recordType));
+        dtoTypes.addAll(MyDtoCompiler.compiler("Contact.dto", contactDto).compile(contactType));
+        return dtoTypes;
     }
 
     @Test

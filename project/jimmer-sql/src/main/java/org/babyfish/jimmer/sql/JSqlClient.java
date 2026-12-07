@@ -13,6 +13,7 @@ import org.babyfish.jimmer.sql.ast.query.MutableRootQuery;
 import org.babyfish.jimmer.sql.ast.query.SubQueryProvider;
 import org.babyfish.jimmer.sql.ast.table.*;
 import org.babyfish.jimmer.sql.ast.table.Table;
+import org.babyfish.jimmer.sql.ast.table.spi.TableLike;
 import org.babyfish.jimmer.sql.ast.table.spi.TableProxy;
 import org.babyfish.jimmer.sql.cache.*;
 import org.babyfish.jimmer.sql.di.AopProxyProvider;
@@ -57,19 +58,26 @@ public interface JSqlClient extends SubQueryProvider, SaveOperations {
 
     <T extends TableProxy<?>> MutableRootQuery<T> createQuery(T table);
 
+    <SE, ST extends Table<SE>, TE, TT extends Table<TE>>
+    MutableRootQuery<AssociationTable<SE, ST, TE, TT>> createQuery(AssociationTable<SE, ST, TE, TT> table);
+
     <T extends BaseTable> MutableRootQuery<T> createQuery(T baseTable);
+
+    MutableBaseQuery createBaseQuery();
 
     MutableBaseQuery createBaseQuery(TableProxy<?> table);
 
+    MutableBaseQuery createBaseQuery(AssociationTable<?, ?, ?, ?> table);
+
     MutableBaseQuery createBaseQuery(BaseTable table);
 
-    <T extends TableProxy<?>, R extends BaseTable> MutableRecursiveBaseQuery<R> createBaseQuery(
+    <T extends TableProxy<?>, R extends TableLike<?>> MutableRecursiveBaseQuery<R> createBaseQuery(
             T table,
             RecursiveRef<R> recursiveRef,
             WeakJoin<T, R> weakJoinLambda
     );
 
-    <T extends TableProxy<?>, R extends BaseTable> MutableRecursiveBaseQuery<R> createBaseQuery(
+    <T extends TableProxy<?>, R extends TableLike<?>> MutableRecursiveBaseQuery<R> createBaseQuery(
             T table,
             RecursiveRef<R> recursiveRef,
             Class<? extends WeakJoin<T, R>> weakJoinType
@@ -79,10 +87,20 @@ public interface JSqlClient extends SubQueryProvider, SaveOperations {
 
     MutableDelete createDelete(TableProxy<?> table);
 
-    <SE, ST extends Table<SE>, TE, TT extends Table<TE>>
-    MutableRootQuery<AssociationTable<SE, ST, TE, TT>> createAssociationQuery(
-            AssociationTable<SE, ST, TE, TT> table
-    );
+    <S extends TableLike<?>> MutableInsert<S> createInsert(TableProxy<?> target, S source);
+
+    <S extends TableLike<?>> MutableInsert<S> createInsert(AssociationTable<?, ?, ?, ?> target, S source);
+
+    <S extends TableLike<?>> MutableUpsert<S> createUpsert(TableProxy<?> target, S source);
+
+    /**
+     * @deprecated Use {@link #createQuery(AssociationTable)}.
+     */
+    @Deprecated
+    default <SE, ST extends Table<SE>, TE, TT extends Table<TE>>
+    MutableRootQuery<AssociationTable<SE, ST, TE, TT>> createAssociationQuery(AssociationTable<SE, ST, TE, TT> table) {
+        return createQuery(table);
+    }
 
     Entities getEntities();
 

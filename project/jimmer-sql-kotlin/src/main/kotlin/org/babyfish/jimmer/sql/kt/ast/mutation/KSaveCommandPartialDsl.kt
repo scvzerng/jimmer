@@ -6,10 +6,7 @@ import org.babyfish.jimmer.meta.TypedProp
 import org.babyfish.jimmer.sql.DissociateAction
 import org.babyfish.jimmer.sql.TargetTransferMode
 import org.babyfish.jimmer.sql.ast.TypeMatchMode
-import org.babyfish.jimmer.sql.ast.mutation.AssociatedSaveMode
-import org.babyfish.jimmer.sql.ast.mutation.DeleteMode
-import org.babyfish.jimmer.sql.ast.mutation.UnloadedVersionBehavior
-import org.babyfish.jimmer.sql.ast.mutation.UpsertMask
+import org.babyfish.jimmer.sql.ast.mutation.*
 import org.babyfish.jimmer.sql.kt.ast.expression.KExpression
 import org.babyfish.jimmer.sql.kt.ast.expression.KNonNullExpression
 import org.babyfish.jimmer.sql.kt.ast.expression.KNullableExpression
@@ -21,19 +18,70 @@ import kotlin.reflect.KProperty1
 @DslScope
 interface KSaveCommandPartialDsl {
 
+    /**
+     * Configure how the `@Version` property of the root entity is saved.
+     * This configuration does not propagate to associated entities.
+     */
+    fun setVersionMode(mode: VersionMode)
+
     fun setAssociatedMode(prop: KProperty1<*, *>, mode: AssociatedSaveMode)
 
     fun setAssociatedMode(prop: ImmutableProp, mode: AssociatedSaveMode)
 
     fun setAssociatedMode(prop: TypedProp.Association<*, *>, mode: AssociatedSaveMode)
 
+    /**
+     * Matches root entities by the single key group declared in their model, even when an id is supplied.
+     * A supplied id is used only for inserting a new row. Matching an existing row never replaces its id;
+     * accepted results contain that existing id.
+     *
+     * Explicit `setKeyProps` for the root type takes precedence, regardless of call order.
+     * Otherwise, exactly one named or unnamed model key group must exist. Missing or ambiguous groups
+     * cause an error when the command is executed. A complete key must be loaded; there is no fallback to id.
+     * Applies to the root types throughout the saved graph. Other types retain their matching rules.
+     * [SaveMode.INSERT_ONLY] performs no conflict lookup and does not require loaded keys.
+     */
+    fun matchByKey()
+
+    /**
+     * Configures the unnamed key group for the properties' declaring entity type.
+     * This defines the key properties without changing the matching priority: a supplied id still wins.
+     * Objects without an id can be matched by a loaded key group.
+     * Does not enable [matchByKey] automatically.
+     * To match root entities by key even when an id is supplied, also call [matchByKey].
+     *
+     * Applies to this type throughout the saved graph. Other types keep their usual id-first matching.
+     * The properties must belong to one type and form a unique key in the database.
+     */
     fun <E : Any> setKeyProps(vararg keyProps: KProperty1<E, *>)
 
+    /** Typed-property form of the unnamed key-group configuration; does not enable [matchByKey]. */
     fun <E : Any> setKeyProps(vararg keyProps: TypedProp.Single<E, *>)
 
+    /**
+     * Configures [group] without changing id precedence; does not enable [matchByKey].
+     * Replaces the group of the same name and preserves other key groups.
+     */
     fun <E : Any> setKeyProps(group: String, vararg keyProps: KProperty1<E, *>)
 
+    /** Typed-property form of the named key-group configuration; does not enable [matchByKey]. */
     fun <E : Any> setKeyProps(group: String, vararg keyProps: TypedProp.Single<E, *>)
+
+    /**
+     * Forbid update assignments derived from entity properties during upsert.
+     *
+     * Equivalent to an [UpsertMask] with no updatable properties. A dialect can still render
+     * a technical update such as `SET column = column` to resolve a conflict and return the
+     * existing row's id or other result fields in one atomic statement. This includes ids
+     * needed to save associations, even without an explicit returning request. Such an SQL
+     * update can contribute to affected-row counts and invoke database update triggers.
+     *
+     * This preserves [SaveMode.UPSERT] semantics: an existing row can be accepted and returned
+     * even though no property values are assigned from the input. Use [SaveMode.INSERT_IF_ABSENT]
+     * to skip conflicting rows instead; those rows are not accepted and must be queried
+     * separately if their data is needed.
+     */
+    fun forbidUpdate()
 
     /**
      * Set UpsertMask with updatable properties
@@ -55,7 +103,7 @@ interface KSaveCommandPartialDsl {
      *
      * @param props Properties that can be updated
      *
-     *          - its length cannot be 0
+     *          - An empty array selects no entity properties for update
      *          - all properties must belong to one entity type
      */
     fun <E : Any> setUpsertMask(vararg props: ImmutableProp)
@@ -80,7 +128,7 @@ interface KSaveCommandPartialDsl {
      *
      * @param props Properties that can be updated
      *
-     *          - its length cannot be 0
+     *          - An empty array selects no entity properties for update
      *          - all properties must belong to one entity type
      */
     fun <E : Any> setUpsertMask(vararg props: KProperty1<E, *>)
@@ -105,7 +153,7 @@ interface KSaveCommandPartialDsl {
      *
      * @param props Properties that can be updated
      *
-     *          - its length cannot be 0
+     *          - An empty array selects no entity properties for update
      *          - all properties must belong to one entity type
      */
     fun <E : Any> setUpsertMask(vararg props: TypedProp.Single<E, *>)
@@ -163,7 +211,12 @@ interface KSaveCommandPartialDsl {
     fun <E : Any> setOptimisticLock(
         type: KClass<E>,
         behavior: UnloadedVersionBehavior = UnloadedVersionBehavior.IGNORE,
-        block: (OptimisticLockContext<E>).() -> KNonNullExpression<Boolean>?
+        block: UpdateConditionContext<E>.() -> KNonNullExpression<Boolean>?
+    )
+
+    fun <E : Any> setUpdateWhere(
+        type: KClass<E>,
+        block: UpdateConditionContext<E>.() -> KNonNullExpression<Boolean>?
     )
 
     fun <E : Any> setPessimisticLock(entityType: KClass<E>, lock: Boolean = true)
@@ -239,7 +292,7 @@ interface KSaveCommandPartialDsl {
         val target: KNonNullTable<E>
     }
 
-    interface OptimisticLockContext<E : Any> : ValueExpressionContext<E> {
+    interface UpdateConditionContext<E : Any> : ValueExpressionContext<E> {
         val table: KNonNullTable<E>
     }
 }

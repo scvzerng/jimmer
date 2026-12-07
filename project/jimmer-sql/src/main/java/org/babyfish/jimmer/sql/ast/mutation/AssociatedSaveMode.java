@@ -33,6 +33,11 @@ public enum AssociatedSaveMode {
     /**
      * If the associated object exists, update it; otherwise, insert it.
      *
+     * <p>Like {@link SaveMode#UPSERT}, a native upsert can use a technical update such as
+     * {@code SET column = column} to return the existing id needed for associations,
+     * even when no property values need updating and no result fields were explicitly
+     * requested. This is still an SQL update, with the corresponding database side effects.</p>
+     *
      * <p>Note that this mode requires the associated object to have either an
      * {@link org.babyfish.jimmer.sql.Id} or {@link org.babyfish.jimmer.sql.Key} properties
      * otherwise an error will be reported.</p>
@@ -48,6 +53,11 @@ public enum AssociatedSaveMode {
     /**
      * Insert the associated object if it is absent.
      * The operation will be ignored if the associated object already exists.
+     *
+     * <p>An existing target's fields and dependent associations are not saved. Its id
+     * can still be looked up to link it to an accepted owner when the ignored insert
+     * does not return that id. Existing links of the owner are preserved; this mode
+     * adds missing links rather than replacing the association.</p>
      */
     APPEND_IF_ABSENT,
 

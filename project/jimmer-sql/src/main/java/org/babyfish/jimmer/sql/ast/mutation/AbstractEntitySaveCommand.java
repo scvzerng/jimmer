@@ -14,6 +14,20 @@ public interface AbstractEntitySaveCommand {
     @NewChain
     AbstractEntitySaveCommand setMode(SaveMode mode);
 
+    /**
+     * Configure how the {@code @Version} property of the root entity is saved.
+     * This configuration does not propagate to associated entities.
+     *
+     * <p>The default is {@link VersionMode#OPTIMISTIC_LOCK}. In
+     * {@link VersionMode#ASSIGNMENT} mode, a loaded version is treated as an
+     * ordinary insert/update value and does not enable an implicit optimistic
+     * lock or automatic increment.</p>
+     *
+     * @param mode The version mode, it cannot be {@code null}
+     */
+    @NewChain
+    AbstractEntitySaveCommand setVersionMode(VersionMode mode);
+
     @NewChain
     AbstractEntitySaveCommand setAssociatedModeAll(AssociatedSaveMode mode);
 
@@ -23,17 +37,68 @@ public interface AbstractEntitySaveCommand {
     @NewChain
     AbstractEntitySaveCommand setAssociatedMode(TypedProp.Association<?, ?> prop, AssociatedSaveMode mode);
 
+    /**
+     * Matches root entities by the single key group declared in their model, even when an id is supplied.
+     * A supplied id is used only for inserting a new row. Matching an existing row never replaces its id;
+     * accepted results contain that existing id.
+     *
+     * <p>If {@code setKeyProps} configures the root entity type, that configuration is used instead,
+     * regardless of call order. Otherwise, the model must declare exactly one key group, named or unnamed.
+     * Missing or ambiguous groups cause an error when the command is executed.</p>
+     *
+     * <p>The selected key must be loaded; matching never falls back to the supplied id.
+     * This configuration applies to the root entity types throughout the saved graph, and does not
+     * change other types' matching rules. {@link SaveMode#INSERT_ONLY} performs no conflict lookup.</p>
+     */
     @NewChain
-    AbstractEntitySaveCommand setKeyProps(ImmutableProp ... props);
+    AbstractEntitySaveCommand matchByKey();
 
+    /**
+     * Configures the unnamed key group for the entity type declaring these properties.
+     *
+     * <p>This defines the key properties without changing the matching priority: a supplied id
+     * still takes precedence. Objects without an id can be matched by a loaded key group.
+     * It does not enable {@link #matchByKey()} automatically.
+     * To match root entities by key even when an id is supplied, also call {@link #matchByKey()}.</p>
+     *
+     * <p>The configuration applies to this entity type throughout the saved graph.
+     * Properties must belong to one type and form a unique key in the database.</p>
+     */
     @NewChain
-    AbstractEntitySaveCommand setKeyProps(String group, ImmutableProp ... props);
+    AbstractEntitySaveCommand setKeyProps(ImmutableProp... props);
 
+    /**
+     * Configures a named key group without changing id precedence, as in {@link #setKeyProps(ImmutableProp...)}.
+     * Replaces the group of the same name and preserves other key groups.
+     */
     @NewChain
-    AbstractEntitySaveCommand setKeyProps(TypedProp.Single<?, ?> ... props);
+    AbstractEntitySaveCommand setKeyProps(String group, ImmutableProp... props);
 
+    /** Typed-property form of {@link #setKeyProps(ImmutableProp...)}. */
     @NewChain
-    AbstractEntitySaveCommand setKeyProps(String group, TypedProp.Single<?, ?> ... props);
+    AbstractEntitySaveCommand setKeyProps(TypedProp.Single<?, ?>... props);
+
+    /** Typed-property form of {@link #setKeyProps(String, ImmutableProp...)}. */
+    @NewChain
+    AbstractEntitySaveCommand setKeyProps(String group, TypedProp.Single<?, ?>... props);
+
+    /**
+     * Forbid update assignments derived from entity properties during upsert.
+     *
+     * <p>This is equivalent to specifying an {@link UpsertMask} whose updatable
+     * property list is empty. A dialect can still render a technical update such as
+     * {@code SET column = column} to resolve a conflict and return the existing row's id
+     * or other result fields in one atomic statement. This includes ids needed to save
+     * associations, even without an explicit returning request. Such an SQL update can
+     * contribute to affected-row counts and invoke database update triggers.</p>
+     *
+     * <p>This preserves {@link SaveMode#UPSERT} semantics: an existing row can be accepted
+     * and returned even though no property values are assigned from the input.
+     * Use {@link SaveMode#INSERT_IF_ABSENT} to skip conflicting rows instead; those rows
+     * are not accepted and must be queried separately if their data is needed.</p>
+     */
+    @NewChain
+    AbstractEntitySaveCommand forbidUpdate();
 
     /**
      * Set UpsertMask with updatable properties
@@ -54,13 +119,13 @@ public interface AbstractEntitySaveCommand {
      * }</pre>
      *
      * @param props Properties that can be updated
-     *          <ul>
-     *              <li>its length cannot be 0</li>
-     *              <li>all properties must belong to one entity type</li>
-     *          </ul>
+     *              <ul>
+     *                  <li>An empty array selects no entity properties for update</li>
+     *                  <li>all properties must belong to one entity type</li>
+     *              </ul>
      */
     @NewChain
-    AbstractEntitySaveCommand setUpsertMask(ImmutableProp ... props);
+    AbstractEntitySaveCommand setUpsertMask(ImmutableProp... props);
 
     /**
      * Set UpsertMask with updatable properties
@@ -81,13 +146,13 @@ public interface AbstractEntitySaveCommand {
      * }</pre>
      *
      * @param props Properties that can be updated
-     *          <ul>
-     *              <li>its length cannot be 0</li>
-     *              <li>all properties must belong to one entity type</li>
-     *          </ul>
+     *              <ul>
+     *                  <li>An empty array selects no entity properties for update</li>
+     *                  <li>all properties must belong to one entity type</li>
+     *              </ul>
      */
     @NewChain
-    AbstractEntitySaveCommand setUpsertMask(TypedProp.Single<?, ?> ... props);
+    AbstractEntitySaveCommand setUpsertMask(TypedProp.Single<?, ?>... props);
 
     /**
      * Set UpsertMask object
@@ -129,6 +194,12 @@ public interface AbstractEntitySaveCommand {
     );
 
     @NewChain
+    <E, T extends Table<E>> AbstractEntitySaveCommand setUpdateWhere(
+            Class<T> tableType,
+            UpdateCondition<E, T> condition
+    );
+
+    @NewChain
     AbstractEntitySaveCommand setAutoIdOnlyTargetCheckingAll();
 
     @NewChain
@@ -143,12 +214,36 @@ public interface AbstractEntitySaveCommand {
     @NewChain
     AbstractEntitySaveCommand setAutoIdOnlyTargetChecking(ImmutableProp prop, boolean checking);
 
+    /**
+     * Sets the default interpretation of id-only objects, including the root object.
+     * Association-specific settings override this default.
+     *
+     * @see #setIdOnlyAsReference(ImmutableProp, boolean)
+     */
     @NewChain
     AbstractEntitySaveCommand setIdOnlyAsReferenceAll(boolean asReference);
 
+    /**
+     * Specifies whether id-only targets of the association represent existing objects.
+     * For an inverse association backed by a foreign key, references only update that foreign key;
+     * they are not inserted, even when the associated save mode permits insertion.
+     * The reference is identified before the framework adds the back-reference.
+     * An explicitly supplied back-reference or any other loaded non-id property makes the target an entity.
+     *
+     * <p>When {@code asReference} is {@code false}, id-only targets follow the associated save mode as entities.
+     * Explicit assignments, forced matched updates and non-IGNORE unloaded-version behavior retain their
+     * entity mutation semantics. Target checking and transfer restrictions still apply.
+     *
+     * @param prop The association property
+     * @param asReference Whether id-only targets represent references
+     * @return The configured command
+     */
     @NewChain
     AbstractEntitySaveCommand setIdOnlyAsReference(ImmutableProp prop, boolean asReference);
 
+    /**
+     * @see #setIdOnlyAsReference(ImmutableProp, boolean)
+     */
     @NewChain
     AbstractEntitySaveCommand setIdOnlyAsReference(TypedProp.Association<?, ?> prop, boolean asReference);
 

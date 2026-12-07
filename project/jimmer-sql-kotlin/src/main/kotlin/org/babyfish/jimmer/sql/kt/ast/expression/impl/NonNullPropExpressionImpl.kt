@@ -67,4 +67,13 @@ internal open class NonNullPropExpressionImpl<T: Any>(
         javaPropExpression
 
     override fun isNullable(): Boolean = false
+
+    override fun equals(other: Any?): Boolean =
+        javaPropExpression == other
+
+    override fun hashCode(): Int =
+        javaPropExpression.hashCode()
+
+    override fun toString(): String =
+        javaPropExpression.toString()
 }

@@ -5,6 +5,7 @@ import org.babyfish.jimmer.meta.ImmutableType;
 import org.babyfish.jimmer.meta.KeyMatcher;
 import org.babyfish.jimmer.sql.DissociateAction;
 import org.babyfish.jimmer.sql.ast.TypeMatchMode;
+import org.babyfish.jimmer.sql.ast.impl.value.PropertyGetter;
 import org.babyfish.jimmer.sql.ast.mutation.*;
 import org.babyfish.jimmer.sql.event.Triggers;
 import org.babyfish.jimmer.sql.runtime.ExceptionTranslator;
@@ -40,8 +41,49 @@ public interface SaveOptions {
         return Collections.emptyMap();
     }
 
+    default Map<PropertyGetter, SaveAssignmentLambda> getColumnAssignments() {
+        return Collections.emptyMap();
+    }
+
+    @Nullable
+    default TypedUpdateCondition getUpdateWhere(ImmutableType type) {
+        return null;
+    }
+
+    default Map<ImmutableType, TypedUpdateCondition> getUpdateWheres() {
+        return Collections.emptyMap();
+    }
+
+    default VersionMode getVersionMode() {
+        return VersionMode.OPTIMISTIC_LOCK;
+    }
+
+    default boolean isForceMatchedUpdate() {
+        return false;
+    }
+
+    /** Whether matchByKey was requested for the given entity type. */
+    default boolean isKeyMatchingRequired(ImmutableType type) {
+        return false;
+    }
+
+    /** Whether an upsert must match the selected target rather than any unique constraint. */
+    default boolean isExactConflictTargetRequired(ImmutableType type) {
+        return isKeyMatchingRequired(type);
+    }
+
+    /** Whether a loaded key group takes precedence over a supplied id for the given type. */
+    default boolean isKeyBasedConflict(ImmutableType type) {
+        return isKeyMatchingRequired(type);
+    }
+
     default boolean hasAssignment(ImmutableType type) {
         for (SaveAssignmentLambda assignment : getAssignments().values()) {
+            if (assignment.type.isAssignableFrom(type)) {
+                return true;
+            }
+        }
+        for (SaveAssignmentLambda assignment : getColumnAssignments().values()) {
             if (assignment.type.isAssignableFrom(type)) {
                 return true;
             }
@@ -77,7 +119,7 @@ public interface SaveOptions {
 
     UnloadedVersionBehavior getUnloadedVersionBehavior(ImmutableType type);
 
-    UserOptimisticLock<?, ?> getUserOptimisticLock(ImmutableType type);
+    UpdateCondition<?, ?> getOptimisticLockCondition(ImmutableType type);
 
     boolean isAutoCheckingProp(ImmutableProp prop);
 
@@ -173,6 +215,46 @@ abstract class AbstractSaveOptionsWrapper implements SaveOptions {
     }
 
     @Override
+    public Map<PropertyGetter, SaveAssignmentLambda> getColumnAssignments() {
+        return raw.getColumnAssignments();
+    }
+
+    @Override
+    public @Nullable TypedUpdateCondition getUpdateWhere(ImmutableType type) {
+        return raw.getUpdateWhere(type);
+    }
+
+    @Override
+    public Map<ImmutableType, TypedUpdateCondition> getUpdateWheres() {
+        return raw.getUpdateWheres();
+    }
+
+    @Override
+    public VersionMode getVersionMode() {
+        return raw.getVersionMode();
+    }
+
+    @Override
+    public boolean isForceMatchedUpdate() {
+        return raw.isForceMatchedUpdate();
+    }
+
+    @Override
+    public boolean isKeyMatchingRequired(ImmutableType type) {
+        return raw.isKeyMatchingRequired(type);
+    }
+
+    @Override
+    public boolean isExactConflictTargetRequired(ImmutableType type) {
+        return raw.isExactConflictTargetRequired(type);
+    }
+
+    @Override
+    public boolean isKeyBasedConflict(ImmutableType type) {
+        return raw.isKeyBasedConflict(type);
+    }
+
+    @Override
     public boolean isTargetTransferable(ImmutableProp prop) {
         return raw.isTargetTransferable(prop);
     }
@@ -233,8 +315,8 @@ abstract class AbstractSaveOptionsWrapper implements SaveOptions {
     }
 
     @Override
-    public UserOptimisticLock<?, ?> getUserOptimisticLock(ImmutableType type) {
-        return raw.getUserOptimisticLock(type);
+    public UpdateCondition<?, ?> getOptimisticLockCondition(ImmutableType type) {
+        return raw.getOptimisticLockCondition(type);
     }
 
     @Override
@@ -351,5 +433,30 @@ class SaveOptionsForAssociatedProp extends AbstractSaveOptionsWrapper {
     @Override
     public boolean isTypeChangeAllowed(ImmutableType type) {
         return super.isAssociatedTypeChangeAllowed(prop, type);
+    }
+
+    @Override
+    public Map<PropertyGetter, SaveAssignmentLambda> getColumnAssignments() {
+        return Collections.emptyMap();
+    }
+
+    @Override
+    public VersionMode getVersionMode() {
+        return VersionMode.OPTIMISTIC_LOCK;
+    }
+
+    @Override
+    public boolean isForceMatchedUpdate() {
+        return false;
+    }
+
+    @Override
+    public boolean isExactConflictTargetRequired(ImmutableType type) {
+        return isKeyMatchingRequired(type);
+    }
+
+    @Override
+    public boolean isKeyBasedConflict(ImmutableType type) {
+        return isKeyMatchingRequired(type);
     }
 }

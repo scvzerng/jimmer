@@ -1,14 +1,10 @@
 package org.babyfish.jimmer.sql.ast.impl.mutation;
 
-import org.babyfish.jimmer.meta.ImmutableProp;
-import org.babyfish.jimmer.meta.ImmutableType;
-import org.babyfish.jimmer.meta.KeyMatcher;
-import org.babyfish.jimmer.meta.TargetLevel;
-import org.babyfish.jimmer.sql.DissociateAction;
-import org.babyfish.jimmer.sql.OneToMany;
-import org.babyfish.jimmer.sql.OneToOne;
-import org.babyfish.jimmer.sql.TargetTransferMode;
+import org.babyfish.jimmer.meta.*;
+import org.babyfish.jimmer.runtime.ImmutableSpi;
+import org.babyfish.jimmer.sql.*;
 import org.babyfish.jimmer.sql.ast.TypeMatchMode;
+import org.babyfish.jimmer.sql.ast.impl.value.PropertyGetter;
 import org.babyfish.jimmer.sql.ast.mutation.*;
 import org.babyfish.jimmer.sql.ast.table.Table;
 import org.babyfish.jimmer.sql.event.TriggerType;
@@ -74,6 +70,13 @@ abstract class AbstractEntitySaveCommandImpl
         }
     }
 
+    static class MatchByKeyCfg extends Cfg {
+
+        MatchByKeyCfg(Cfg prev) {
+            super(prev);
+        }
+    }
+
     static class KeyGroupsCfg extends Cfg {
 
         final MapNode<ImmutableType, Map<String, Set<ImmutableProp>>> mapNode;
@@ -101,7 +104,8 @@ abstract class AbstractEntitySaveCommandImpl
                         );
                     } else if (!prop.isColumnDefinition()) {
                         throw new IllegalArgumentException(
-                                "'" + prop  + "' of key group \"" + group + "\" cannot be key property because it is not property with column definition"
+                                "'" + prop + "' of key group \"" + group +
+                                        "\" cannot be key property because it is not property with column definition"
                         );
                     }
                     if (type == null) {
@@ -132,6 +136,60 @@ abstract class AbstractEntitySaveCommandImpl
         }
     }
 
+    static class VersionModeCfg extends Cfg {
+
+        final VersionMode mode;
+
+        VersionModeCfg(Cfg prev, VersionMode mode) {
+            super(prev);
+            this.mode = Objects.requireNonNull(mode, "mode cannot be null");
+        }
+    }
+
+    static class ForceMatchedUpdateCfg extends Cfg {
+
+        ForceMatchedUpdateCfg(Cfg prev) {
+            super(prev);
+        }
+    }
+
+    static class ExactConflictTargetRequiredCfg extends Cfg {
+
+        final boolean byKey;
+
+        ExactConflictTargetRequiredCfg(Cfg prev, boolean byKey) {
+            super(prev);
+            this.byKey = byKey;
+        }
+    }
+
+    static Cfg addForbiddenUpdateMask(Cfg cfg, ImmutableType type) {
+        InheritanceInfo inheritanceInfo = type.getInheritanceInfo();
+        if (inheritanceInfo != null && inheritanceInfo.getStrategy() == InheritanceType.JOINED) {
+            cfg = new UpsertMaskCfg(
+                    cfg,
+                    forbiddenUpdateMask(cfg, inheritanceInfo.getRootType())
+            );
+            for (ImmutableType tableType : Operator.joinedTableTypes(inheritanceInfo.getRootType(), type)) {
+                cfg = new UpsertMaskCfg(
+                        cfg,
+                        forbiddenUpdateMask(cfg, tableType)
+                );
+            }
+            return cfg;
+        }
+        return new UpsertMaskCfg(cfg, forbiddenUpdateMask(cfg, type));
+    }
+
+    private static UpsertMask<?> forbiddenUpdateMask(Cfg cfg, ImmutableType type) {
+        UpsertMaskCfg maskCfg = cfg.as(UpsertMaskCfg.class);
+        UpsertMask<?> mask = MapNode.toMap(maskCfg, it -> it.mapNode).get(type);
+        if (mask == null) {
+            mask = UpsertMask.of(type.getJavaClass());
+        }
+        return mask.forbidUpdate();
+    }
+
     static class AssignmentCfg extends Cfg {
 
         final MapNode<ImmutableProp, SaveAssignmentLambda> mapNode;
@@ -150,15 +208,7 @@ abstract class AbstractEntitySaveCommandImpl
                                 "\""
                 );
             }
-            if (!prop.isColumnDefinition() ||
-                    prop.isId() ||
-                    prop.isVersion() ||
-                    prop.isLogicalDeleted() ||
-                    prop.isDiscriminator()) {
-                throw new IllegalArgumentException(
-                        "The property \"" + prop + "\" cannot be a save assignment target"
-                );
-            }
+            validateAssignmentTarget(prop);
             AssignmentCfg p = prev.as(AssignmentCfg.class);
             if (p != null && p.mapNode.containsKey(prop)) {
                 throw new IllegalArgumentException(
@@ -169,6 +219,58 @@ abstract class AbstractEntitySaveCommandImpl
                     p != null ? p.mapNode : null,
                     prop,
                     new SaveAssignmentLambda(type, expression)
+            );
+        }
+    }
+
+    private static void validateAssignmentTarget(ImmutableProp prop) {
+        if (!prop.isColumnDefinition() || prop.isId() || prop.isLogicalDeleted() || prop.isDiscriminator()) {
+            throw new IllegalArgumentException("The property \"" + prop + "\" cannot be a save assignment target");
+        }
+    }
+
+    static class ColumnAssignmentCfg extends Cfg {
+
+        final MapNode<PropertyGetter, SaveAssignmentLambda> mapNode;
+
+        ColumnAssignmentCfg(Cfg prev, PropertyGetter target, SaveAssignmentExpression<?, ?, ?> expression) {
+            super(prev);
+            validateAssignmentTarget(target.prop());
+            ColumnAssignmentCfg p = prev.as(ColumnAssignmentCfg.class);
+            if (p != null && p.mapNode.containsKey(target)) {
+                throw new IllegalArgumentException("The save assignment column \"" + target + "\" is configured more than once");
+            }
+            this.mapNode = new MapNode<>(
+                    p != null ? p.mapNode : null,
+                    target,
+                    new SaveAssignmentLambda(target.prop().getDeclaringType(), expression)
+            );
+        }
+    }
+
+    static class UpdateWhereCfg extends Cfg {
+
+        final MapNode<ImmutableType, TypedUpdateCondition> mapNode;
+
+        UpdateWhereCfg(
+                Cfg prev,
+                ImmutableType type,
+                UpdateCondition<?, ?> condition
+        ) {
+            super(prev);
+            if (!type.isEntity()) {
+                throw new IllegalArgumentException(
+                        "Cannot set update where for the type \"" +
+                                type +
+                                "\" because it is not an entity"
+                );
+            }
+            Objects.requireNonNull(condition, "condition cannot be null");
+            UpdateWhereCfg p = prev.as(UpdateWhereCfg.class);
+            this.mapNode = new MapNode<>(
+                    p != null ? p.mapNode : null,
+                    type,
+                    new TypedUpdateCondition(type, condition)
             );
         }
     }
@@ -401,11 +503,11 @@ abstract class AbstractEntitySaveCommandImpl
         }
     }
 
-     static class PessimisticLockCfg extends Cfg {
+    static class PessimisticLockCfg extends Cfg {
 
-         final MapNode<ImmutableType, Boolean> mapNode;
+        final MapNode<ImmutableType, Boolean> mapNode;
 
-         final Boolean defaultValue;
+        final Boolean defaultValue;
 
         public PessimisticLockCfg(Cfg prev, boolean defaultValue) {
             super(prev);
@@ -414,38 +516,39 @@ abstract class AbstractEntitySaveCommandImpl
             this.defaultValue = defaultValue;
         }
 
-         public PessimisticLockCfg(Cfg prev, Class<?> entityType, boolean checking) {
-             super(prev);
-             ImmutableType type = ImmutableType.get(entityType);
-             PessimisticLockCfg p = prev.as(PessimisticLockCfg.class);
-             this.mapNode = new MapNode<>(p != null ? p.mapNode : null, type, checking);
-             this.defaultValue = p != null && p.defaultValue;
-         }
+        public PessimisticLockCfg(Cfg prev, Class<?> entityType, boolean checking) {
+            super(prev);
+            ImmutableType type = ImmutableType.get(entityType);
+            PessimisticLockCfg p = prev.as(PessimisticLockCfg.class);
+            this.mapNode = new MapNode<>(p != null ? p.mapNode : null, type, checking);
+            this.defaultValue = p != null && p.defaultValue;
+        }
     }
 
-    static class OptimisticLockLambdaCfg extends Cfg {
+    static class OptimisticLockConditionCfg extends Cfg {
 
         final MapNode<ImmutableType, UnloadedVersionBehavior> behaviorMapNode;
 
-        final MapNode<ImmutableType, UserOptimisticLock<Object, Table<Object>>> lamdadaMapNode;
+        final MapNode<ImmutableType, UpdateCondition<Object, Table<Object>>> conditionMapNode;
 
-        public OptimisticLockLambdaCfg(
+        public OptimisticLockConditionCfg(
                 Cfg prev,
                 ImmutableType type,
                 UnloadedVersionBehavior behavior,
-                UserOptimisticLock<Object, Table<Object>> block
+                UpdateCondition<Object, Table<Object>> condition
         ) {
             super(prev);
             if (!type.isEntity()) {
                 throw new IllegalArgumentException(
-                        "Cannot set the optimistic lock lambda for the type \"" +
+                        "Cannot set the optimistic lock condition for the type \"" +
                                 type +
                                 "\" because it is not entity"
                 );
             }
-            OptimisticLockLambdaCfg p = prev.as(OptimisticLockLambdaCfg.class);
+            Objects.requireNonNull(condition, "condition cannot be null");
+            OptimisticLockConditionCfg p = prev.as(OptimisticLockConditionCfg.class);
             this.behaviorMapNode = new MapNode<>(p != null ? p.behaviorMapNode : null, type, behavior);
-            this.lamdadaMapNode = new MapNode<>(p != null ? p.lamdadaMapNode : null, type, block);
+            this.conditionMapNode = new MapNode<>(p != null ? p.conditionMapNode : null, type, condition);
         }
     }
 
@@ -480,9 +583,23 @@ abstract class AbstractEntitySaveCommandImpl
 
         private final Map<ImmutableType, KeyMatcher> keyMatcherMap;
 
+        private final Set<ImmutableType> keyMatchingTypes;
+
         private final Map<ImmutableType, UpsertMask<?>> upsertMaskMap;
 
         private final Map<ImmutableProp, SaveAssignmentLambda> assignmentMap;
+
+        private final Map<PropertyGetter, SaveAssignmentLambda> columnAssignmentMap;
+
+        private final Map<ImmutableType, TypedUpdateCondition> updateWhereMap;
+
+        private final VersionMode versionMode;
+
+        private final boolean forceMatchedUpdate;
+
+        private final boolean exactConflictTargetRequired;
+
+        private final boolean keyBasedConflict;
 
         private final Map<ImmutableProp, Boolean> autoCheckingMap;
 
@@ -524,7 +641,7 @@ abstract class AbstractEntitySaveCommandImpl
 
         private final Map<ImmutableType, UnloadedVersionBehavior> optimisticLockBehaviorMap;
 
-        private final Map<ImmutableType, UserOptimisticLock<Object, Table<Object>>> optimisticLockLambdaMap;
+        private final Map<ImmutableType, UpdateCondition<Object, Table<Object>>> optimisticLockConditionMap;
 
         private final boolean dumbBatchAcceptable;
 
@@ -550,6 +667,11 @@ abstract class AbstractEntitySaveCommandImpl
             KeyGroupsCfg keyPropsCfg = cfg.as(KeyGroupsCfg.class);
             UpsertMaskCfg upsertMaskCfg = cfg.as(UpsertMaskCfg.class);
             AssignmentCfg assignmentCfg = cfg.as(AssignmentCfg.class);
+            ColumnAssignmentCfg columnAssignmentCfg = cfg.as(ColumnAssignmentCfg.class);
+            UpdateWhereCfg updateWhereCfg = cfg.as(UpdateWhereCfg.class);
+            VersionModeCfg versionModeCfg = cfg.as(VersionModeCfg.class);
+            ForceMatchedUpdateCfg forceMatchedUpdateCfg = cfg.as(ForceMatchedUpdateCfg.class);
+            ExactConflictTargetRequiredCfg exactConflictTargetRequiredCfg = cfg.as(ExactConflictTargetRequiredCfg.class);
             IdOnlyAutoCheckingCfg idOnlyAutoCheckingCfg = cfg.as(IdOnlyAutoCheckingCfg.class);
             IdOnlyAsReferenceCfg idOnlyAsReferenceCfg = cfg.as(IdOnlyAsReferenceCfg.class);
             KeyOnlyAsReferenceCfg keyOnlyAsReferenceCfg = cfg.as(KeyOnlyAsReferenceCfg.class);
@@ -561,7 +683,7 @@ abstract class AbstractEntitySaveCommandImpl
             AssociatedTypeChangeAllowedCfg associatedTypeChangeAllowedCfg =
                     cfg.as(AssociatedTypeChangeAllowedCfg.class);
             PessimisticLockCfg pessimisticLockCfg = cfg.as(PessimisticLockCfg.class);
-            OptimisticLockLambdaCfg optimisticLockLambdaCfg = cfg.as(OptimisticLockLambdaCfg.class);
+            OptimisticLockConditionCfg optimisticLockConditionCfg = cfg.as(OptimisticLockConditionCfg.class);
             DumbBatchAcceptableCfg dumbBatchAcceptableCfg = cfg.as(DumbBatchAcceptableCfg.class);
             SaveReturningEnabledCfg saveReturningEnabledCfg = cfg.as(SaveReturningEnabledCfg.class);
             SaveResultReadsAllPropertiesCfg saveResultReadsAllPropertiesCfg = cfg.as(SaveResultReadsAllPropertiesCfg.class);
@@ -587,14 +709,35 @@ abstract class AbstractEntitySaveCommandImpl
             this.maxCommandJoinCount = maxCommandJoinCountCfg != null ?
                     maxCommandJoinCountCfg.maxCommandJoinCount :
                     sqlClient.getMaxCommandJoinCount();
+            this.keyMatchingTypes = cfg.as(MatchByKeyCfg.class) != null ? rootTypes() : Collections.emptySet();
             this.keyMatcherMap = keyMatcherMap(MapNode.toMap(keyPropsCfg, it -> it.mapNode));
             this.upsertMaskMap = MapNode.toMap(upsertMaskCfg, it -> it.mapNode);
             this.assignmentMap = MapNode.toMap(assignmentCfg, it -> it.mapNode);
-            if (this.mode == SaveMode.INSERT_ONLY && !this.assignmentMap.isEmpty()) {
+            this.columnAssignmentMap = MapNode.toMap(columnAssignmentCfg, it -> it.mapNode);
+            this.versionMode = versionModeCfg != null ? versionModeCfg.mode : VersionMode.OPTIMISTIC_LOCK;
+            if (this.versionMode != VersionMode.ASSIGNMENT) {
+                Set<ImmutableProp> assignmentProps = new LinkedHashSet<>(this.assignmentMap.keySet());
+                for (PropertyGetter getter : columnAssignmentMap.keySet()) {
+                    assignmentProps.add(getter.prop());
+                }
+                for (ImmutableProp prop : assignmentProps) {
+                    if (prop.isVersion()) {
+                        throw new IllegalArgumentException(
+                                "The version property \"" + prop +
+                                        "\" can only be a save assignment target in ASSIGNMENT version mode"
+                        );
+                    }
+                }
+            }
+            if (this.mode == SaveMode.INSERT_ONLY && (!this.assignmentMap.isEmpty() || !this.columnAssignmentMap.isEmpty())) {
                 throw new IllegalArgumentException(
                         "Save assignment expressions cannot be used with INSERT_ONLY mode"
                 );
             }
+            this.updateWhereMap = MapNode.toMap(updateWhereCfg, it -> it.mapNode);
+            this.forceMatchedUpdate = forceMatchedUpdateCfg != null;
+            this.exactConflictTargetRequired = exactConflictTargetRequiredCfg != null;
+            this.keyBasedConflict = exactConflictTargetRequiredCfg != null && exactConflictTargetRequiredCfg.byKey;
             this.autoCheckingMap = MapNode.toMap(idOnlyAutoCheckingCfg, it -> it.mapNode);
             this.autoCheckingAll = idOnlyAutoCheckingCfg != null && idOnlyAutoCheckingCfg.defaultValue;
             this.idOnlyAsReferenceMap = MapNode.toMap(idOnlyAsReferenceCfg, it -> it.mapNode);
@@ -629,8 +772,8 @@ abstract class AbstractEntitySaveCommandImpl
             this.pessimisticLockAll = pessimisticLockCfg != null ?
                     pessimisticLockCfg.defaultValue :
                     false;
-            this.optimisticLockBehaviorMap = MapNode.toMap(optimisticLockLambdaCfg, it -> it.behaviorMapNode);
-            this.optimisticLockLambdaMap = MapNode.toMap(optimisticLockLambdaCfg, it -> it.lamdadaMapNode);
+            this.optimisticLockBehaviorMap = MapNode.toMap(optimisticLockConditionCfg, it -> it.behaviorMapNode);
+            this.optimisticLockConditionMap = MapNode.toMap(optimisticLockConditionCfg, it -> it.conditionMapNode);
             this.dumbBatchAcceptable = dumbBatchAcceptableCfg != null && dumbBatchAcceptableCfg.acceptable;
             this.saveReturningEnabled = saveReturningEnabledCfg != null ?
                     saveReturningEnabledCfg.enabled :
@@ -670,7 +813,7 @@ abstract class AbstractEntitySaveCommandImpl
 
         @SuppressWarnings("unchecked")
         public <T> T getArument() {
-            return (T)argument;
+            return (T) argument;
         }
 
         @Override
@@ -727,6 +870,46 @@ abstract class AbstractEntitySaveCommandImpl
         @Override
         public Map<ImmutableProp, SaveAssignmentLambda> getAssignments() {
             return assignmentMap;
+        }
+
+        @Override
+        public Map<PropertyGetter, SaveAssignmentLambda> getColumnAssignments() {
+            return columnAssignmentMap;
+        }
+
+        @Override
+        public TypedUpdateCondition getUpdateWhere(ImmutableType type) {
+            return updateWhereMap.get(type);
+        }
+
+        @Override
+        public Map<ImmutableType, TypedUpdateCondition> getUpdateWheres() {
+            return updateWhereMap;
+        }
+
+        @Override
+        public VersionMode getVersionMode() {
+            return versionMode;
+        }
+
+        @Override
+        public boolean isForceMatchedUpdate() {
+            return forceMatchedUpdate;
+        }
+
+        @Override
+        public boolean isKeyMatchingRequired(ImmutableType type) {
+            return keyMatchingTypes.contains(type);
+        }
+
+        @Override
+        public boolean isExactConflictTargetRequired(ImmutableType type) {
+            return exactConflictTargetRequired || isKeyMatchingRequired(type);
+        }
+
+        @Override
+        public boolean isKeyBasedConflict(ImmutableType type) {
+            return keyBasedConflict || isKeyMatchingRequired(type);
         }
 
         public boolean isAutoCheckingProp(ImmutableProp prop) {
@@ -841,8 +1024,8 @@ abstract class AbstractEntitySaveCommandImpl
         }
 
         @Override
-        public UserOptimisticLock<Object, Table<Object>> getUserOptimisticLock(ImmutableType type) {
-            return optimisticLockLambdaMap.get(type);
+        public UpdateCondition<Object, Table<Object>> getOptimisticLockCondition(ImmutableType type) {
+            return optimisticLockConditionMap.get(type);
         }
 
         @Override
@@ -889,6 +1072,12 @@ abstract class AbstractEntitySaveCommandImpl
                     associatedMode,
                     associatedModeMap,
                     assignmentMap,
+                    columnAssignmentMap,
+                    updateWhereMap,
+                    versionMode,
+                    forceMatchedUpdate,
+                    exactConflictTargetRequired,
+                    keyBasedConflict,
                     targetTransferModeMap,
                     targetTransferModeAll,
                     typeMatchMode,
@@ -905,6 +1094,7 @@ abstract class AbstractEntitySaveCommandImpl
                     saveResultReadsAllProperties,
                     deleteMode,
                     keyMatcherMap,
+                    keyMatchingTypes,
                     autoCheckingAll,
                     autoCheckingMap,
                     dissociateActionMap
@@ -926,6 +1116,10 @@ abstract class AbstractEntitySaveCommandImpl
                     pessimisticLockAll == other.pessimisticLockAll &&
                     saveReturningEnabled == other.saveReturningEnabled &&
                     saveResultReadsAllProperties == other.saveResultReadsAllProperties &&
+                    versionMode == other.versionMode &&
+                    forceMatchedUpdate == other.forceMatchedUpdate &&
+                    exactConflictTargetRequired == other.exactConflictTargetRequired &&
+                    keyBasedConflict == other.keyBasedConflict &&
                     mode == other.mode &&
                     deleteMode == other.deleteMode &&
                     Objects.equals(argument, other.argument) &&
@@ -937,7 +1131,10 @@ abstract class AbstractEntitySaveCommandImpl
                     associatedTypeChangeAllowedTypeMap.equals(other.associatedTypeChangeAllowedTypeMap) &&
                     associatedModeMap.equals(other.associatedModeMap) &&
                     assignmentMap.equals(other.assignmentMap) &&
+                    columnAssignmentMap.equals(other.columnAssignmentMap) &&
+                    updateWhereMap.equals(other.updateWhereMap) &&
                     keyMatcherMap.equals(other.keyMatcherMap) &&
+                    keyMatchingTypes.equals(other.keyMatchingTypes) &&
                     autoCheckingMap.equals(other.autoCheckingMap) &&
                     dissociateActionMap.equals(other.dissociateActionMap) &&
                     pessimisticLockMap.equals(other.pessimisticLockMap);
@@ -951,6 +1148,12 @@ abstract class AbstractEntitySaveCommandImpl
                     ", associatedMode=" + associatedMode +
                     ", associatedModeMap=" + associatedModeMap +
                     ", assignmentMap=" + assignmentMap +
+                    ", columnAssignmentMap=" + columnAssignmentMap +
+                    ", updateWhereMap=" + updateWhereMap +
+                    ", versionMode=" + versionMode +
+                    ", forceMatchedUpdate=" + forceMatchedUpdate +
+                    ", exactConflictTargetRequired=" + exactConflictTargetRequired +
+                    ", keyBasedConflict=" + keyBasedConflict +
                     ", targetTransferableMap=" + targetTransferModeMap +
                     ", targetTransferModeAll=" + targetTransferModeAll +
                     ", typeMatchMode=" + typeMatchMode +
@@ -967,25 +1170,49 @@ abstract class AbstractEntitySaveCommandImpl
                     ", saveResultReadsAllProperties=" + saveResultReadsAllProperties +
                     ", deleteMode=" + deleteMode +
                     ", keyMatcherMap=" + keyMatcherMap +
+                    ", keyMatchingTypes=" + keyMatchingTypes +
                     ", autoCheckingMap=" + autoCheckingMap +
                     ", autoCheckingAll=" + autoCheckingAll +
                     ", dissociateActionMap=" + dissociateActionMap +
-                    ", optimisticLockLambdaMap=" + optimisticLockLambdaMap +
+                    ", optimisticLockConditionMap=" + optimisticLockConditionMap +
                     '}';
+        }
+
+        private Set<ImmutableType> rootTypes() {
+            Set<ImmutableType> types = new LinkedHashSet<>();
+            Iterable<?> entities = argument instanceof Iterable<?> ? (Iterable<?>) argument : Collections.singleton(argument);
+            for (Object entity : entities) {
+                types.add(((ImmutableSpi) entity).__type());
+            }
+            return types;
         }
 
         private Map<ImmutableType, KeyMatcher> keyMatcherMap(
                 Map<ImmutableType, Map<String, Set<ImmutableProp>>> map
         ) {
-            if (map.isEmpty()) {
+            if (map.isEmpty() && keyMatchingTypes.isEmpty()) {
                 return Collections.emptyMap();
             }
             Map<ImmutableType, KeyMatcher> keyMatcherMap = new LinkedHashMap<>();
             for (Map.Entry<ImmutableType, Map<String, Set<ImmutableProp>>> e : map.entrySet()) {
                 ImmutableType type = e.getKey();
-                Map<String, Set<ImmutableProp>> groupMap = new LinkedHashMap<>(type.getKeyMatcher().toMap());
+                // Explicit root keys must not compete with annotated groups when matchByKey is requested.
+                Map<String, Set<ImmutableProp>> groupMap = keyMatchingTypes.contains(type) ?
+                        new LinkedHashMap<>() : new LinkedHashMap<>(type.getKeyMatcher().toMap());
                 groupMap.putAll(e.getValue());
                 keyMatcherMap.put(type, KeyMatcher.of(type, groupMap));
+            }
+            for (ImmutableType keyMatchingType : keyMatchingTypes) {
+                keyMatcherMap.computeIfAbsent(keyMatchingType, type -> {
+                    KeyMatcher matcher = type.getKeyMatcher();
+                    if (matcher.toMap().size() != 1) {
+                        throw new IllegalArgumentException(
+                                "Cannot match entity type \"" + type + "\" by key: expected exactly one key group, but found " +
+                                        matcher.toMap().size() + ". Specify the key properties with setKeyProps"
+                        );
+                    }
+                    return matcher;
+                });
             }
             return keyMatcherMap;
         }

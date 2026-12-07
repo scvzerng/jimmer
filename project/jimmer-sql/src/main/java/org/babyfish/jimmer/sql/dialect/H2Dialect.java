@@ -37,6 +37,22 @@ public class H2Dialect extends DefaultDialect {
     }
 
     @Override
+    public boolean isRootlessSelectionCastRequired() {
+        return true;
+    }
+
+    @Override
+    public String getRootlessSelectionCastType(Class<?> javaType) {
+        // DECIMAL without a scale rounds fractional input to an integer in H2.
+        return javaType == BigDecimal.class ? "decfloat" : super.getRootlessSelectionCastType(javaType);
+    }
+
+    @Override
+    public InsertFromSelectRenderer getInsertFromSelectRenderer() {
+        return InsertFromSelectRenderers.H2;
+    }
+
+    @Override
     public String arrayTypeSuffix() {
         return " array";
     }
@@ -137,6 +153,11 @@ public class H2Dialect extends DefaultDialect {
     }
 
     @Override
+    public boolean isUpsertWithUpdateWhereSupported() {
+        return true;
+    }
+
+    @Override
     public boolean isUpsertWithConflictPredicateSupported() {
         return true;
     }
@@ -153,6 +174,11 @@ public class H2Dialect extends DefaultDialect {
 
     @Override
     public boolean isInsertReturningSupported() {
+        return true;
+    }
+
+    @Override
+    public boolean isUpsertReturningSupported() {
         return true;
     }
 
@@ -267,7 +293,7 @@ public class H2Dialect extends DefaultDialect {
             }
             ctx.sql(" then update").enter(AbstractSqlBuilder.ScopeType.SET);
             if (ctx.hasUpdatedColumns()) {
-            ctx.appendUpdatingAssignments("tb_1_.", "", "tb_2_.", "");
+                ctx.appendUpdatingAssignments("tb_1_.", "", "tb_2_.", "");
             } else {
                 ctx.appendFakeUpdateAssignment("tb_1_.", "");
             }
@@ -334,7 +360,7 @@ public class H2Dialect extends DefaultDialect {
         }
         LockWait wait = forUpdate.getLockWait();
         if (wait == LockWait.NO_WAIT) {
-            builder.sql(" no wait");
+            builder.sql(" nowait");
         } else if (wait == LockWait.SKIP_LOCKED) {
             if (forUpdate.getLockMode().isShared()) {
                 throw new IllegalArgumentException(

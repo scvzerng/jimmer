@@ -1,12 +1,14 @@
 package org.babyfish.jimmer.ksp.dto
 
 import com.google.devtools.ksp.getClassDeclarationByName
+import com.google.devtools.ksp.getDeclaredFunctions
+import com.google.devtools.ksp.getDeclaredProperties
 import com.google.devtools.ksp.processing.CodeGenerator
 import com.google.devtools.ksp.processing.Dependencies
 import com.google.devtools.ksp.processing.Resolver
 import com.google.devtools.ksp.symbol.KSAnnotation
 import com.google.devtools.ksp.symbol.KSFile
-import com.google.devtools.ksp.symbol.Origin
+import com.google.devtools.ksp.symbol.KSType
 import com.squareup.kotlinpoet.*
 import com.squareup.kotlinpoet.ParameterizedTypeName.Companion.parameterizedBy
 import com.squareup.kotlinpoet.ksp.toAnnotationSpec
@@ -854,11 +856,11 @@ class DtoGenerator private constructor(
         }
         for (hiddenFlatProp in dtoType.hiddenFlatProps) {
             if (!hiddenFlatProp.baseProp.isId) {
-                addHiddenFetcherField(hiddenFlatProp)
+                addHiddenFetcherField(hiddenFlatProp, owner)
             }
         }
         for (foldProp in dtoType.foldProps) {
-            addFoldFetcherFields(foldProp.targetType)
+            addFoldFetcherFields(foldProp.targetType, owner)
         }
     }
 
@@ -1099,7 +1101,7 @@ class DtoGenerator private constructor(
             val prop = pathNode.prop
             val packageName = prop.declaringType.packageName
             val name = if (pathNode.isAssociatedId) {
-                "${prop.name}Id"
+                prop.idViewProp?.name ?: "${prop.name}Id"
             } else {
                 prop.name
             }
@@ -1119,15 +1121,15 @@ class DtoGenerator private constructor(
         add("%L {\n", prop.baseProp.name)
         indent()
         for (childProp in targetDtoType.dtoProps) {
-            addHiddenFetcherField(childProp)
+            addHiddenFetcherField(childProp, owner)
         }
         for (hiddenFlatProp in targetDtoType.hiddenFlatProps) {
             if (!hiddenFlatProp.baseProp.isId) {
-                addHiddenFetcherField(hiddenFlatProp)
+                addHiddenFetcherField(hiddenFlatProp, owner)
             }
         }
         for (foldProp in targetDtoType.foldProps) {
-            addFoldFetcherFields(foldProp.targetType)
+            addFoldFetcherFields(foldProp.targetType, owner)
         }
         unindent()
         add("\n}\n")
@@ -1212,11 +1214,14 @@ class DtoGenerator private constructor(
                         if (isBuilderRequired && anno.qualifiedName == ctx.jacksonTypes.jsonDeserialize.reflectionName()) {
                             continue
                         }
+
+                        val targets = allowedTargets(anno.qualifiedName)
                         val target = if (anno.qualifiedName.startsWith("com.fasterxml.jackson.")) {
-                            AnnotationSpec.UseSiteTarget.GET
+                            targets.firstOrNull { it == AnnotationSpec.UseSiteTarget.GET } ?: targets.firstOrNull()
                         } else {
-                            allowedTargets(anno.qualifiedName).firstOrNull() ?: continue
-                        }
+                            targets.firstOrNull()
+                        } ?: continue
+
                         addAnnotation(
                             standardSpec(
                                 annotationOf(anno, ctx.resolver, target)
@@ -1232,7 +1237,7 @@ class DtoGenerator private constructor(
                                     .setterBuilder()
                                     .addParameter(name, typeName)
                                     .addStatement("field = %L", name)
-                                    .addStatement("%L = true", stateProp)
+                                    .addStatement("this.%L = true", stateProp)
                                     .build()
                             )
                         }
@@ -1543,7 +1548,7 @@ class DtoGenerator private constructor(
         for (concreteType in knownConcreteTypes(dtoType.baseType)) {
             val value = concreteType.discriminatorValue ?: continue
             beginControlFlow(
-                "if (%L == %T.get(%T::class.java).inheritanceInfo!!.discriminatorValue(%S))",
+                "if (this.%L == %T.get(%T::class.java).inheritanceInfo!!.discriminatorValue(%S))",
                 discriminatorProp.name,
                 IMMUTABLE_TYPE_CLASS_NAME,
                 polymorphicRootType.className,
@@ -1558,7 +1563,7 @@ class DtoGenerator private constructor(
             endControlFlow()
         }
         addStatement(
-            "throw %T(%S + %L + %S)",
+            "throw %T(%S + this.%L + %S)",
             IllegalArgumentException::class,
             "Illegal discriminator value \"",
             discriminatorProp.name,
@@ -1610,11 +1615,11 @@ class DtoGenerator private constructor(
                                 }
                                 val statePropName = statePropName(dtoProp, false)
                                 if (statePropName !== null) {
-                                    beginControlFlow("if (%L)", statePropName)
-                                    addDraftAssignment(dtoProp, dtoProp.name)
+                                    beginControlFlow("if (this.%L)", statePropName)
+                                    addDraftAssignment(dtoProp, "this.${dtoProp.name}")
                                     endControlFlow()
                                 } else {
-                                    addDraftAssignment(dtoProp, dtoProp.name)
+                                    addDraftAssignment(dtoProp, "this.${dtoProp.name}")
                                 }
                             }
                         }
@@ -1629,14 +1634,14 @@ class DtoGenerator private constructor(
     ) {
         val value = dtoType.baseType.discriminatorValue ?: return
         beginControlFlow(
-            "if (%L != %T.get(%T::class.java).inheritanceInfo!!.discriminatorValue(%S))",
+            "if (this.%L != %T.get(%T::class.java).inheritanceInfo!!.discriminatorValue(%S))",
             discriminatorProp.name,
             IMMUTABLE_TYPE_CLASS_NAME,
             polymorphicRootType.className,
             value
         )
         addStatement(
-            "throw %T(%S + %L + %S)",
+            "throw %T(%S + this.%L + %S)",
             IllegalArgumentException::class,
             "Discriminator value \"",
             discriminatorProp.name,
@@ -2178,7 +2183,7 @@ class DtoGenerator private constructor(
                 .apply {
                     for (prop in dtoType.props) {
                         addStatement(
-                            "%S -> %L",
+                            "%S -> this.%L",
                             if (getter) {
                                 StringUtil.identifier(
                                     if (propTypeName(prop) == BOOLEAN) "is" else "get",
@@ -2566,7 +2571,6 @@ class DtoGenerator private constructor(
                                 // hashCode 直接返回 0
                                 addStatement("return 0")
                             } else {
-                                addStatement("var _hash = 0")
                                 dtoType.props.forEachIndexed { index, prop ->
                                     val hashCodeFunName = if (propTypeName(prop).isArray()) {
                                         "contentHashCode"
@@ -2574,15 +2578,16 @@ class DtoGenerator private constructor(
                                         "hashCode"
                                     }
                                     addStatement(
-                                        "_hash = 31 * _hash + %L",
+                                        "%L %L",
+                                        if (index == 0) "var _hash =" else "_hash = 31 * _hash +",
                                         if (prop.isNullable) {
-                                            "(${prop.alias}?.$hashCodeFunName() ?: 0)"
+                                            "(this.${prop.alias}?.$hashCodeFunName() ?: 0)"
                                         } else {
-                                            "${prop.alias}.$hashCodeFunName()"
+                                            "this.${prop.alias}.$hashCodeFunName()"
                                         }
                                     )
                                     statePropName(prop, false)?.let {
-                                        addStatement("_hash = _hash * 31 + %L.hashCode()", it)
+                                        addStatement("_hash = _hash * 31 + this.%L.hashCode()", it)
                                     }
                                 }
                                 addStatement("return _hash")
@@ -2616,14 +2621,14 @@ class DtoGenerator private constructor(
                                     }
                                     val statePropName = statePropName(prop, false)
                                     if (statePropName !== null) {
-                                        add("%L == _other.%L && (\n", statePropName, statePropName)
+                                        add("this.%L == _other.%L && (\n", statePropName, statePropName)
                                         indent()
-                                        add("!%L || ", statePropName)
+                                        add("!this.%L || ", statePropName)
                                     }
                                     if (propTypeName(prop).isArray()) {
-                                        add("%L.contentEquals(_other.%L)", prop.alias, prop.alias)
+                                        add("this.%L.contentEquals(_other.%L)", prop.alias, prop.alias)
                                     } else {
-                                        add("%L == _other.%L", prop.alias, prop.alias)
+                                        add("this.%L == _other.%L", prop.alias, prop.alias)
                                     }
                                     if (statePropName !== null) {
                                         unindent()
@@ -2665,25 +2670,16 @@ class DtoGenerator private constructor(
                                 for (prop in dtoType.props) {
                                     val stateFieldName = statePropName(prop, false)
                                     if (stateFieldName != null) {
-                                        beginControlFlow("if (%L)", stateFieldName)
+                                        beginControlFlow("if (this.%L)", stateFieldName)
                                     } else if (prop is DtoProp<*, *> && prop.getInputModifier() == DtoModifier.FUZZY) {
-                                        beginControlFlow("if (%L != null)", prop.getName())
+                                        beginControlFlow("if (this.%L != null)", prop.getName())
                                     }
-                                    if (prop.getName() == "builder") {
-                                        addStatement(
-                                            "builder.append(separator).append(%S).append(this.%L)",
-                                            prop.getName() + '=',
-                                            prop.getName()
-                                        )
-                                        addStatement("separator = \", \"")
-                                    } else {
-                                        addStatement(
-                                            "builder.append(separator).append(%S).append(%L)",
-                                            prop.getName() + '=',
-                                            prop.getName()
-                                        )
-                                        addStatement("separator = \", \"")
-                                    }
+                                    addStatement(
+                                        "builder.append(separator).append(%S).append(this.%L)",
+                                        prop.getName() + '=',
+                                        prop.getName()
+                                    )
+                                    addStatement("separator = \", \"")
                                     if (stateFieldName != null || (prop is DtoProp<*, *> && prop.getInputModifier() == DtoModifier.FUZZY)) {
                                         endControlFlow()
                                     }
@@ -2694,7 +2690,7 @@ class DtoGenerator private constructor(
                                 add("return %S +\n", simpleNamePart() + "(")
                                 dtoType.props.forEachIndexed { index, prop ->
                                     add(
-                                        "    %S + %L + \n",
+                                        "    %S + this.%L + \n",
                                         (if (index == 0) "" else ", ") + prop.name + '=',
                                         prop.name
                                     )
@@ -2851,32 +2847,9 @@ class DtoGenerator private constructor(
                             CodeBlock
                                 .builder()
                                 .apply {
-                                    var vararg = false
-                                    if (anno.valueMap.let { it.size == 1 && it.keys.first() == "value" }) {
-                                        val declaration = resolver.getClassDeclarationByName(anno.qualifiedName)
-                                        if (declaration?.origin == Origin.KOTLIN || declaration?.origin == Origin.KOTLIN_LIB) {
-                                            vararg = declaration.primaryConstructor?.parameters?.any {
-                                                it.name?.asString() == "value" && it.isVararg
-                                            } ?: false
-                                        }
-                                    }
-                                    if (vararg) {
-                                        val value = anno.valueMap.values.first()
-                                        if (value is ArrayValue) {
-                                            for (i in 0 until value.elements.size) {
-                                                if (i != 0) {
-                                                    add(", ")
-                                                }
-                                                add(value.elements[i])
-                                            }
-                                        } else {
-                                            add(value)
-                                        }
-                                    } else {
-                                        add("\n")
-                                        add(anno.valueMap)
-                                        add("\n")
-                                    }
+                                    add("\n")
+                                    add(anno, resolver)
+                                    add("\n")
                                 }
                                 .build()
                         )
@@ -2897,37 +2870,33 @@ class DtoGenerator private constructor(
                 .useSiteTarget(target)
                 .build()
 
-        private fun CodeBlock.Builder.add(value: Value) {
-            when (value) {
-                is ArrayValue -> {
-                    add("[\n")
-                    indent()
-                    var addSeparator = false
-                    for (element in value.elements) {
-                        if (addSeparator) {
-                            add(", \n")
-                        } else {
-                            addSeparator = true
-                        }
-                        add(element)
+        private fun CodeBlock.Builder.add(value: Value, type: KSType, resolver: Resolver, vararg: Boolean = false) {
+            val elementType = annotationElementType(type, resolver) ?: if (vararg) type else null
+            if (elementType != null) {
+                val elements = (value as? ArrayValue)?.elements ?: listOf(value)
+                add("[\n")
+                indent()
+                for ((index, element) in elements.withIndex()) {
+                    if (index != 0) {
+                        add(", \n")
                     }
-                    unindent()
-                    add("\n]")
+                    add(element, elementType, resolver)
                 }
+                unindent()
+                add("\n]")
+                return
+            }
+            when (value) {
+                is ArrayValue -> throw DtoException("Annotation parameter of type \"$type\" is not an array")
 
                 is AnnoValue -> {
-                    add("%T", ClassName.bestGuess(value.anno.qualifiedName))
-                    if (value.anno.valueMap.isEmpty()) {
-                        add("{}")
-                    } else if (value.anno.valueMap.let { it.size == 1 && it.keys.first() == "value" }) {
-                        add("(")
-                        add(value.anno.valueMap.values.first())
-                        add(")")
-                    } else {
-                        add("(\n")
-                        add(value.anno.valueMap)
-                        add("\n)")
+                    add("%T(", ClassName.bestGuess(value.anno.qualifiedName))
+                    if (value.anno.valueMap.isNotEmpty()) {
+                        add("\n")
+                        add(value.anno, resolver)
+                        add("\n")
                     }
+                    add(")")
                 }
 
                 is TypeRefValue -> value.typeRef.let {
@@ -2955,20 +2924,53 @@ class DtoGenerator private constructor(
             }
         }
 
-        private fun CodeBlock.Builder.add(valueMap: Map<String, Value>) {
-            indent()
-            var addSeparator = false
-            for ((name, value) in valueMap) {
-                if (addSeparator) {
-                    add(", \n")
-                } else {
-                    addSeparator = true
+        private fun CodeBlock.Builder.add(anno: Anno, resolver: Resolver) {
+            val declaration = resolver.getClassDeclarationByName(anno.qualifiedName)
+                ?: throw DtoException("Cannot resolve annotation \"${anno.qualifiedName}\"")
+            val constructor = declaration.primaryConstructor
+            val parameters = if (constructor != null) {
+                constructor.parameters.associate {
+                    it.name!!.asString() to AnnotationParameter(it.type.fastResolve(), it.isVararg)
                 }
+            } else {
+                (
+                    declaration.getDeclaredFunctions().filter { it.parameters.isEmpty() && it.returnType != null }.map {
+                        it.simpleName.asString() to AnnotationParameter(it.returnType!!.fastResolve())
+                    } + declaration.getDeclaredProperties().map {
+                        it.simpleName.asString() to AnnotationParameter(it.type.fastResolve())
+                    }
+                ).toMap()
+            }
+            indent()
+            for ((index, entry) in anno.valueMap.entries.withIndex()) {
+                if (index != 0) {
+                    add(", \n")
+                }
+                val (name, value) = entry
+                val parameter = parameters[name]
+                    ?: throw DtoException("Annotation \"${anno.qualifiedName}\" has no parameter \"$name\"")
                 add("%N = ", name)
-                add(value)
+                try {
+                    add(value, parameter.type, resolver, parameter.vararg)
+                } catch (ex: DtoException) {
+                    throw DtoException("Illegal argument \"$name\" of annotation \"${anno.qualifiedName}\": ${ex.message}", ex)
+                }
             }
             unindent()
         }
+
+        private fun annotationElementType(type: KSType, resolver: Resolver): KSType? {
+            val name = type.declaration.qualifiedName?.asString()
+            return when (name) {
+                "kotlin.Array" -> type.arguments.single().type!!.fastResolve()
+                "kotlin.BooleanArray", "kotlin.ByteArray", "kotlin.ShortArray", "kotlin.IntArray",
+                "kotlin.LongArray", "kotlin.FloatArray", "kotlin.DoubleArray", "kotlin.CharArray" ->
+                    resolver.getClassDeclarationByName(name.removeSuffix("Array"))!!.asType(emptyList())
+                else -> null
+            }
+        }
+
+        private class AnnotationParameter(val type: KSType, val vararg: Boolean = false)
 
         fun typeName(typeRef: TypeRef?): TypeName {
             val typeName = if (typeRef === null) {

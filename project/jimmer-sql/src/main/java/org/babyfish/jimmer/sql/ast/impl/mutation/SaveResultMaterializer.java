@@ -25,6 +25,30 @@ class SaveResultMaterializer {
         this.ctx = ctx;
     }
 
+    static List<ImmutableProp> keyLookupProps(SaveContext ctx, Batch<DraftSpi> batch) {
+        List<ImmutableProp> props = new ArrayList<>();
+        ImmutableProp versionProp = batch.shape().getType().getVersionProp();
+        if (versionProp != null) {
+            props.add(versionProp);
+        }
+        if (ctx.path.getParent() == null && ctx.fetcher != null) {
+            SaveShapeMatcher matcher = SaveShapeMatcher.forSaveInput(ctx.options);
+            for (ImmutableProp prop : SaveFetcherAnalysis.of(ctx.fetcher, batch.shape().getType()).getReturningProps()) {
+                if (props.contains(prop)) {
+                    continue;
+                }
+                for (DraftSpi draft : batch.entities()) {
+                    if (ctx.options.isSaveResultReadsAllProperties() ||
+                            !matcher.isScalarPropSatisfiedByInput(draft, ctx.fetcher.getImmutableType(), prop)) {
+                        props.add(prop);
+                        break;
+                    }
+                }
+            }
+        }
+        return props;
+    }
+
     void materialize(List<DraftSpi> drafts, Iterable<Batch<DraftSpi>> batches) {
         if (ctx.path.getParent() != null) {
             fetchIdIfNecessary(drafts, batches);
@@ -79,7 +103,7 @@ class SaveResultMaterializer {
         PropId idPropId = ctx.path.getType().getIdProp().getId();
         SaveShapeMatcher inputShapeMatcher = SaveShapeMatcher.forSaveInput(ctx.options);
         for (DraftSpi draft : drafts) {
-            if (ctx.isSaveReturningNotAccepted(draft)) {
+            if (!fillIdIfNecessary && ctx.isSaveReturningNotAccepted(draft)) {
                 // Returning row-count 0 rows must remain unmaterialized.
                 ++index;
                 continue;
@@ -228,7 +252,7 @@ class SaveResultMaterializer {
                             continue;
                         }
                         Map<Object, ImmutableSpi> subMap = map.values().iterator().next();
-                        Object key = Keys.keyOf(draft, keyProps);
+                        Object key = Keys.matchingKeyOf(draft, keyProps);
                         ImmutableSpi fetched = subMap.get(key);
                         if (unloadPropIds == null) {
                             draft.__set(idPropId, fetched.__get(idPropId));
@@ -449,6 +473,8 @@ class SaveResultMaterializer {
                         if (value != null) {
                             if (prop.isReferenceList(TargetLevel.OBJECT)) {
                                 value = draft.__draftContext().toDraftList(
+                                        draft,
+                                        propId,
                                         (List<Object>) value,
                                         (Class<Object>) prop.getElementClass(),
                                         true

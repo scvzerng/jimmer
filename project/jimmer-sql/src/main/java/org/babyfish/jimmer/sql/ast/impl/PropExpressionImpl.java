@@ -4,7 +4,9 @@ import org.babyfish.jimmer.EmbeddableDto;
 import org.babyfish.jimmer.meta.EmbeddedLevel;
 import org.babyfish.jimmer.meta.ImmutableProp;
 import org.babyfish.jimmer.meta.TargetLevel;
-import org.babyfish.jimmer.sql.ast.*;
+import org.babyfish.jimmer.sql.ast.Expression;
+import org.babyfish.jimmer.sql.ast.PropExpression;
+import org.babyfish.jimmer.sql.ast.Selection;
 import org.babyfish.jimmer.sql.ast.impl.render.AbstractSqlBuilder;
 import org.babyfish.jimmer.sql.ast.impl.render.BatchSqlBuilder;
 import org.babyfish.jimmer.sql.ast.impl.table.FetcherSelectionImpl;
@@ -25,7 +27,6 @@ import org.jetbrains.annotations.Nullable;
 import java.time.temporal.Temporal;
 import java.util.Date;
 import java.util.List;
-import java.util.Objects;
 
 public class PropExpressionImpl<T>
         extends AbstractExpression<T>
@@ -186,12 +187,11 @@ public class PropExpressionImpl<T>
 
     @Override
     public void accept(@NotNull AstVisitor visitor) {
-        TableImplementor<?> tableImplementor = TableProxies.resolve(table, visitor.getAstContext());
-        visitor.visitTableReference(
-                visitor.realTableForAnalysis(tableImplementor),
-                prop,
-                rawId
-        );
+        AstContext ctx = visitor.getAstContext();
+        Object replacement = ctx.getMutationExpressionReplacement(table);
+        Table<?> actualTable = replacement instanceof Table<?> ? (Table<?>) replacement : table;
+        TableImplementor<?> tableImplementor = TableProxies.resolve(actualTable, ctx);
+        visitor.visitPropExpression(visitor.realTableForAnalysis(tableImplementor), this);
     }
 
     @Override
@@ -215,11 +215,24 @@ public class PropExpressionImpl<T>
 
     @Override
     public void renderTo(@NotNull AbstractSqlBuilder<?> abstractBuilder, boolean ignoreBrackets) {
+        Object expressionReplacement = abstractBuilder.getMutationExpressionReplacement(this);
+        if (expressionReplacement instanceof Ast) {
+            ((Ast) expressionReplacement).renderTo(abstractBuilder);
+            return;
+        }
+        if (expressionReplacement instanceof String) {
+            String sql = (String) expressionReplacement;
+            abstractBuilder.sql(ignoreBrackets && sql.startsWith("(") ? sql.substring(1, sql.length() - 1) : sql);
+            return;
+        }
         if (abstractBuilder.renderValueGetter(this)) {
             return;
         }
+        Object replacement = abstractBuilder.getMutationExpressionReplacement(table);
+        Table<?> actualTable = replacement instanceof Table<?> ? (Table<?>) replacement : table;
         SqlBuilder builder = abstractBuilder.assertSimple();
-        TableImplementor<?> tableImplementor = TableProxies.resolve(table, builder.getAstContext());
+        AstContext ctx = builder.getAstContext();
+        TableImplementor<?> tableImplementor = TableProxies.resolve(actualTable, ctx);
         EmbeddedColumns.Partial partial = getPartial(builder.getAstContext().getSqlClient().getMetadataStrategy());
         if (partial != null) {
             if (ignoreBrackets || partial.size() == 1) {
@@ -262,15 +275,12 @@ public class PropExpressionImpl<T>
 
     @Override
     public boolean equals(Object o) {
-        if (this == o) return true;
-        if (o == null || getClass() != o.getClass()) return false;
-        PropExpressionImpl<?> that = (PropExpressionImpl<?>) o;
-        return table.equals(that.table) && prop.equals(that.prop) && Objects.equals(path, that.path);
+        return PropExpressionEquality.equals(this, o);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(table, prop, path);
+        return PropExpressionEquality.hashCode(this);
     }
 
     @Override
@@ -372,7 +382,7 @@ public class PropExpressionImpl<T>
         @Override
         public <XE extends Expression<?>> XE get(String prop) {
             ImmutableProp deeperProp = this.deepestProp.getTargetType().getProp(prop);
-            return (XE)PropExpressionImpl.of(this, deeperProp);
+            return (XE) PropExpressionImpl.of(this, deeperProp);
         }
 
         @SuppressWarnings("unchecked")
@@ -387,7 +397,7 @@ public class PropExpressionImpl<T>
                                 "\""
                 );
             }
-            return (XE)PropExpressionImpl.of(this, prop);
+            return (XE) PropExpressionImpl.of(this, prop);
         }
 
         @Override

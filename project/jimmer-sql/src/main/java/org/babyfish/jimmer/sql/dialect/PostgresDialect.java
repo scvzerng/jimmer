@@ -6,6 +6,7 @@ import org.babyfish.jimmer.sql.ast.impl.ExpressionPrecedences;
 import org.babyfish.jimmer.sql.ast.impl.query.ForUpdate;
 import org.babyfish.jimmer.sql.ast.impl.render.AbstractSqlBuilder;
 import org.babyfish.jimmer.sql.ast.query.LockWait;
+import org.babyfish.jimmer.sql.collection.TypedList;
 import org.babyfish.jimmer.sql.runtime.Reader;
 import org.jetbrains.annotations.Nullable;
 import org.postgresql.util.PGobject;
@@ -17,6 +18,11 @@ import java.util.UUID;
 import java.util.function.IntSupplier;
 
 public class PostgresDialect extends DefaultDialect {
+
+    @Override
+    public InsertFromSelectRenderer getInsertFromSelectRenderer() {
+        return InsertFromSelectRenderers.POSTGRES;
+    }
 
     private static final Reader<PGobject> PG_OBJECT_READER = new Reader<PGobject>() {
         @Override
@@ -84,6 +90,62 @@ public class PostgresDialect extends DefaultDialect {
     @Override
     public boolean isArraySupported() {
         return true;
+    }
+
+    @Override
+    public boolean appendArrayLiteral(StringBuilder builder, TypedList<?> values) {
+        builder.append("ARRAY[");
+        boolean separator = false;
+        for (Object value : values) {
+            if (separator) {
+                builder.append(", ");
+            }
+            separator = true;
+            if (value == null) {
+                builder.append("NULL");
+            } else if (value instanceof Boolean) {
+                builder.append((Boolean) value ? "TRUE" : "FALSE");
+            } else if (value instanceof Number &&
+                    !(value instanceof Float && !Float.isFinite((Float) value)) &&
+                    !(value instanceof Double && !Double.isFinite((Double) value))) {
+                builder.append(value);
+            } else {
+                appendArrayString(builder, value.toString());
+            }
+        }
+        builder.append("]::").append(values.getSqlElementType()).append("[]");
+        return true;
+    }
+
+    private static void appendArrayString(StringBuilder builder, String value) {
+        boolean escaped = false;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\\' || c < ' ') {
+                escaped = true;
+                break;
+            }
+        }
+        if (escaped) {
+            builder.append('E');
+        }
+        builder.append('\'');
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\'') {
+                builder.append("''");
+            } else if (c == '\\') {
+                builder.append("\\\\");
+            } else if (c < ' ') {
+                builder.append('\\')
+                        .append((char) ('0' + (c >> 6)))
+                        .append((char) ('0' + ((c >> 3) & 7)))
+                        .append((char) ('0' + (c & 7)));
+            } else {
+                builder.append(c);
+            }
+        }
+        builder.append('\'');
     }
 
     @Override
@@ -190,6 +252,11 @@ public class PostgresDialect extends DefaultDialect {
     }
 
     @Override
+    public boolean isUpsertWithUpdateWhereSupported() {
+        return true;
+    }
+
+    @Override
     public boolean isUpsertWithNullableKeySupported() {
         return true;
     }
@@ -211,6 +278,11 @@ public class PostgresDialect extends DefaultDialect {
 
     @Override
     public boolean isInsertReturningSupported() {
+        return true;
+    }
+
+    @Override
+    public boolean isUpsertReturningSupported() {
         return true;
     }
 
@@ -327,6 +399,9 @@ public class PostgresDialect extends DefaultDialect {
             }
         } else if (ctx.hasGeneratedId() || ctx.isFakeUpdateRequired()) {
             ctx.sql(" do update set ").appendFakeUpdateAssignment("tb_1_.", "");
+            if (ctx.hasUpdateCondition()) {
+                ctx.sql(" where ").appendUpdateCondition("tb_1_.", "", "excluded.", "");
+            }
             if (ctx.isCurrentRowReturningRequired()) {
                 ctx.sql(" returning ").appendReturning("");
             } else if (ctx.hasGeneratedId()) {
@@ -534,13 +609,16 @@ public class PostgresDialect extends DefaultDialect {
         }
         LockWait wait = forUpdate.getLockWait();
         if (wait == LockWait.NO_WAIT) {
-            builder.sql(" no wait");
+            builder.sql(" nowait");
         } else if (wait == LockWait.SKIP_LOCKED) {
             builder.sql(" skip locked");
         } else if (wait instanceof IntSupplier) {
-            IntSupplier supplier = (IntSupplier) wait;
-            int seconds = supplier.getAsInt();
-            builder.sql(" wait ").sql(Integer.toString(seconds));
+            throw new IllegalArgumentException(
+                    "Postgres does not support " +
+                            wait +
+                            ", please use LockWait.NO_WAIT, LockWait.SKIP_LOCKED " +
+                            "or configure the \"lock_timeout\" parameter of the database session"
+            );
         }
     }
 }

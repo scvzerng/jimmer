@@ -1,8 +1,10 @@
 package org.babyfish.jimmer.sql.ast.impl.base;
 
+import org.babyfish.jimmer.impl.util.Classes;
 import org.babyfish.jimmer.sql.ast.Expression;
 import org.babyfish.jimmer.sql.ast.Selection;
 import org.babyfish.jimmer.sql.ast.impl.Ast;
+import org.babyfish.jimmer.sql.ast.impl.ExpressionImplementor;
 import org.babyfish.jimmer.sql.ast.impl.query.ConfigurableBaseQueryImpl;
 import org.babyfish.jimmer.sql.ast.impl.render.AbstractSqlBuilder;
 import org.babyfish.jimmer.sql.ast.impl.table.RealTable;
@@ -37,24 +39,55 @@ final class BaseSelectionAliasRenderer implements BaseSelectionAliasRender {
         BaseQueryExport export = export(
                 ((BaseTableImplementor) realBaseTable.getTableLikeImplementor()).toSymbol()
         );
-        BaseQueryExportSelection exportSelection =
-                export != null ? export.selectionOrNull(index) : null;
+        if (export == null || export.isEmpty()) {
+            if (index == 0) {
+                builder.separator().sql(cte ? "1" : "1 as c0");
+            }
+            return;
+        }
+        BaseQueryExportSelection exportSelection = export.selectionOrNull(index);
         if (exportSelection == null) {
             return;
         }
 
         if (selection instanceof Expression<?>) {
             builder.separator();
+            ConfigurableBaseQueryImpl<?> query =
+                    ((BaseTableImplementor) realBaseTable.getTableLikeImplementor()).toSymbol().getQuery();
+            boolean rootless = query.getMutableQuery().getTableLikeImplementor() == null;
+            String castType = null;
+            if (rootless) {
+                castType = builder.sqlClient().getDialect().getRootlessSelectionCastType(
+                        Classes.primitiveTypeOf(((ExpressionImplementor<?>) selection).getType())
+                );
+            }
+            if (castType != null) {
+                builder.sql("cast(");
+            }
             ((Ast) selection).renderTo(builder);
+            if (castType != null) {
+                builder.sql(" as ").sql(castType).sql(")");
+            }
             if (!cte) {
-                builder.sql(" c").sql(Integer.toString(exportSelection.expressionIndex()));
+                builder.sql(
+                        rootless ?
+                                " as c" :
+                                " c"
+                ).sql(Integer.toString(exportSelection.expressionIndex()));
             }
             return;
         }
         RealTable realTable = TableProxies.resolve((Table<?>) selection, builder.getAstContext())
                 .realTable(builder.getQueryRenderContext());
+        BaseTableOwner sourceOwner = BaseTableOwner.of((Table<?>) selection);
         for (BaseQueryExportColumn column : exportSelection.columns()) {
             RealTable childTable = childTableByKeys(realTable, column.getTableKeys());
+            BaseQueryRead sourceRead = sourceOwner == null ? null :
+                    column.getFormula() != null ?
+                            builder.getQueryRenderContext().getBaseQueryReadSupport()
+                                    .formula(sourceOwner, childTable, column.getFormula()) :
+                            builder.getQueryRenderContext().getBaseQueryReadSupport()
+                                    .column(sourceOwner, childTable, column.getName(), column.isForeignKeyInBaseQuery());
             if (column.isForeignKeyInBaseQuery()) {
                 RealTable newChildTable = childTable.getParent();
                 if (newChildTable != null) {
@@ -63,7 +96,9 @@ final class BaseSelectionAliasRenderer implements BaseSelectionAliasRender {
             }
             String alias = builder.alias(childTable);
             builder.separator();
-            if (column.getFormula() != null) {
+            if (sourceRead != null) {
+                builder.sql(builder.alias(sourceRead.getRealBaseTable())).sql(".c").sql(Integer.toString(sourceRead.index(0)));
+            } else if (column.getFormula() != null) {
                 builder.sql(column.getFormula().toSql(alias));
             } else {
                 builder
@@ -86,9 +121,13 @@ final class BaseSelectionAliasRenderer implements BaseSelectionAliasRender {
         int size = selections.size();
         BaseQueryExport export = export(baseTableImplementor.toSymbol());
         builder.enter(AbstractSqlBuilder.ScopeType.TUPLE);
+        if (export == null || export.isEmpty()) {
+            builder.sql("c0").leave();
+            return;
+        }
         for (int i = 0; i < size; i++) {
             Selection<?> selection = selections.get(i);
-            BaseQueryExportSelection exportSelection = export != null ? export.selectionOrNull(i) : null;
+            BaseQueryExportSelection exportSelection = export.selectionOrNull(i);
             if (exportSelection == null) {
                 continue;
             }

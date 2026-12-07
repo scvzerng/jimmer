@@ -1,12 +1,15 @@
 package org.babyfish.jimmer.sql.ast.impl.mutation;
 
+import org.babyfish.jimmer.ImmutableObjects;
 import org.babyfish.jimmer.meta.ImmutableProp;
 import org.babyfish.jimmer.meta.ImmutableType;
 import org.babyfish.jimmer.meta.TargetLevel;
 import org.babyfish.jimmer.runtime.DraftSpi;
 import org.babyfish.jimmer.sql.OneToMany;
+import org.babyfish.jimmer.sql.ast.Predicate;
 import org.babyfish.jimmer.sql.ast.mutation.AffectedTable;
 import org.babyfish.jimmer.sql.ast.mutation.SaveMode;
+import org.babyfish.jimmer.sql.ast.mutation.UnloadedVersionBehavior;
 import org.babyfish.jimmer.sql.exception.SaveException;
 import org.babyfish.jimmer.sql.fetcher.Fetcher;
 import org.babyfish.jimmer.sql.meta.IdGenerator;
@@ -38,9 +41,20 @@ class SaveContext extends MutationContext {
 
     final boolean backReferenceFrozen;
 
+    // Targets were references before Saver injected the inverse association's FK.
+    final boolean backReferenceOnly;
+
     private final SaveResultCoverage saveResultCoverage;
 
-    private final Set<DraftSpi> saveReturningNotAcceptedDrafts;
+    private final Set<DraftSpi> rejectedDrafts;
+
+    private final Set<DraftSpi> unavailableAssociationTargets;
+
+    private final Set<DraftSpi> preselectedAcceptedDrafts;
+
+    boolean updateWhereEnabled;
+
+    Predicate updateWherePredicate;
 
     SaveContext(
             SaveOptions options,
@@ -73,9 +87,12 @@ class SaveContext extends MutationContext {
         this.trigger = trigger;
         this.backReferenceProp = null;
         this.backReferenceFrozen = false;
+        this.backReferenceOnly = false;
         this.affectedRowCountMap = affectedRowCountMap;
         this.saveResultCoverage = new SaveResultCoverage();
-        this.saveReturningNotAcceptedDrafts = Collections.newSetFromMap(new IdentityHashMap<>());
+        this.rejectedDrafts = Collections.newSetFromMap(new IdentityHashMap<>());
+        this.unavailableAssociationTargets = Collections.newSetFromMap(new IdentityHashMap<>());
+        this.preselectedAcceptedDrafts = Collections.newSetFromMap(new IdentityHashMap<>());
     }
 
     private SaveContext(SaveContext parent, ImmutableProp prop, ImmutableProp backProp) {
@@ -111,6 +128,7 @@ class SaveContext extends MutationContext {
             options = options.withAssociatedOptions(prop);
         }
         this.options = options;
+        this.backReferenceOnly = false;
         this.con = parent.con;
         this.fetcher = null;
         this.trigger = parent.trigger;
@@ -131,12 +149,19 @@ class SaveContext extends MutationContext {
         }
         this.affectedRowCountMap = parent.affectedRowCountMap;
         this.saveResultCoverage = parent.saveResultCoverage;
-        this.saveReturningNotAcceptedDrafts = parent.saveReturningNotAcceptedDrafts;
+        this.rejectedDrafts = parent.rejectedDrafts;
+        this.unavailableAssociationTargets = parent.unavailableAssociationTargets;
+        this.preselectedAcceptedDrafts = parent.preselectedAcceptedDrafts;
     }
 
     private SaveContext(SaveContext base, JSqlClientImplementor sqlClient) {
+        this(base, base.options.withSqlClient(sqlClient), base.backReferenceOnly);
+    }
+
+    private SaveContext(SaveContext base, SaveOptions options, boolean backReferenceOnly) {
         super(base.path);
-        this.options = base.options.withSqlClient(sqlClient);
+        this.options = options;
+        this.backReferenceOnly = backReferenceOnly;
         this.con = base.con;
         this.fetcher = base.fetcher;
         this.trigger = base.trigger;
@@ -144,7 +169,24 @@ class SaveContext extends MutationContext {
         this.backReferenceProp = base.backReferenceProp;
         this.backReferenceFrozen = base.backReferenceFrozen;
         this.saveResultCoverage = base.saveResultCoverage;
-        this.saveReturningNotAcceptedDrafts = base.saveReturningNotAcceptedDrafts;
+        this.rejectedDrafts = base.rejectedDrafts;
+        this.unavailableAssociationTargets = base.unavailableAssociationTargets;
+        this.preselectedAcceptedDrafts = base.preselectedAcceptedDrafts;
+        this.updateWhereEnabled = base.updateWhereEnabled;
+        this.updateWherePredicate = base.updateWherePredicate;
+    }
+
+    boolean isIdOnlyReference(DraftSpi draft) {
+        return draft.__isLoaded(draft.__type().getIdProp().getId()) &&
+                !options.isForceMatchedUpdate() &&
+                options.isIdOnlyAsReference(path.getProp()) &&
+                !options.hasAssignment(draft.__type()) &&
+                options.getUnloadedVersionBehavior(draft.__type()) == UnloadedVersionBehavior.IGNORE &&
+                ImmutableObjects.isIdOnly(draft);
+    }
+
+    SaveContext backReferenceOnly() {
+        return new SaveContext(this, options.withMode(SaveMode.UPDATE_ONLY), true);
     }
 
     public Object allocateId() {
@@ -248,10 +290,34 @@ class SaveContext extends MutationContext {
     }
 
     public void markSaveReturningNotAccepted(DraftSpi draft) {
-        saveReturningNotAcceptedDrafts.add(draft);
+        rejectedDrafts.add(draft);
     }
 
     public boolean isSaveReturningNotAccepted(DraftSpi draft) {
-        return saveReturningNotAcceptedDrafts.contains(draft);
+        return rejectedDrafts.contains(draft);
+    }
+
+    public void markRejected(DraftSpi draft) {
+        rejectedDrafts.add(draft);
+    }
+
+    public boolean isRejected(DraftSpi draft) {
+        return rejectedDrafts.contains(draft);
+    }
+
+    public void markAssociationTargetUnavailable(DraftSpi draft) {
+        unavailableAssociationTargets.add(draft);
+    }
+
+    public boolean isAssociationTargetUnavailable(DraftSpi draft) {
+        return unavailableAssociationTargets.contains(draft);
+    }
+
+    public void markPreselectedAccepted(DraftSpi draft) {
+        preselectedAcceptedDrafts.add(draft);
+    }
+
+    public boolean isPreselectedAccepted(DraftSpi draft) {
+        return preselectedAcceptedDrafts.contains(draft);
     }
 }

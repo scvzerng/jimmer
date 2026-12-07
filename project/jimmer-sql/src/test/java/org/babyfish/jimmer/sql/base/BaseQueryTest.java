@@ -1,12 +1,10 @@
 package org.babyfish.jimmer.sql.base;
 
-import java.math.BigDecimal;
-import java.util.Arrays;
-import java.util.List;
-import java.util.UUID;
-
+import org.babyfish.jimmer.sql.JSqlClient;
 import org.babyfish.jimmer.sql.ast.*;
+import org.babyfish.jimmer.sql.ast.impl.base.BaseTableSelections;
 import org.babyfish.jimmer.sql.ast.query.BaseTableProjection;
+import org.babyfish.jimmer.sql.ast.query.ConfigurableBaseQuery;
 import org.babyfish.jimmer.sql.ast.query.TypedBaseQuery;
 import org.babyfish.jimmer.sql.ast.query.TypedRootQuery;
 import org.babyfish.jimmer.sql.ast.table.BaseTable;
@@ -22,12 +20,232 @@ import org.babyfish.jimmer.sql.model.*;
 import org.babyfish.jimmer.sql.model.embedded.*;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.math.BigDecimal;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.UUID;
 
 public class BaseQueryTest extends AbstractQueryTest {
+
+    @Test
+    public void testPropertyExpressionToString() {
+        BookStoreTable store = BookStoreTable.$;
+        BaseTable2<StringExpression, StringExpression> source = getSqlClient().createBaseQuery(store)
+                .addSelect(store.name()).addSelect(store.website()).asBaseTable();
+        Assertions.assertEquals("BookStore.name", BaseTableSelections.of(store.name(), source, 0).toString());
+        Assertions.assertEquals("BookStore.website", BaseTableSelections.of(store.website(), source, 1).toString());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"derived", "cte", "nested"})
+    public void testSelectedTableToManyJoin(String kind) {
+        BookStoreTable store = BookStoreTable.$;
+        ConfigurableBaseQuery<BookStoreTable> query = getSqlClient().createBaseQuery(store)
+                .where(store.name().eq("MANNING")).select(store);
+        BookStoreTable source = "cte".equals(kind) ? query.asCteBaseTable() : query.asBaseTable();
+        if ("nested".equals(kind)) {
+            source = getSqlClient().createBaseQuery(source).select(source).asBaseTable();
+        }
+        BookTable books = source.asTableEx().books();
+        TypedRootQuery<String> result = getSqlClient().createQuery(source).orderBy(books.edition()).select(books.name());
+        jdbc(con -> Assertions.assertEquals(
+                Arrays.asList("GraphQL in Action", "GraphQL in Action", "GraphQL in Action"), result.execute(con)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSelectedTableManyToManyJoin(boolean nested) {
+        BookTable book = BookTable.$;
+        BookTable source = getSqlClient().createBaseQuery(book)
+                .where(book.id().eq(Constants.learningGraphQLId3)).select(book).asBaseTable();
+        if (nested) {
+            source = getSqlClient().createBaseQuery(source).select(source).asBaseTable();
+        }
+        AuthorTable authors = source.asTableEx().authors();
+        TypedRootQuery<String> result = getSqlClient().createQuery(source)
+                .orderBy(authors.firstName()).select(authors.firstName());
+        jdbc(con -> Assertions.assertEquals(Arrays.asList("Alex", "Eve"), result.execute(con)));
+    }
+
+    @Test
+    public void testSelectedTableJoinChain() {
+        BookStoreTable store = BookStoreTable.$;
+        BookStoreTable source = getSqlClient().createBaseQuery(store)
+                .where(store.name().eq("MANNING")).select(store).asBaseTable();
+        AuthorTable authors = source.asTableEx().books().authors();
+        jdbc(con -> Assertions.assertEquals(Collections.singletonList("Samer"), getSqlClient().createQuery(source)
+                .select(authors.firstName()).distinct().execute(con)));
+    }
+
+    @Test
+    public void testSelectedTableInverseManyToManyJoin() {
+        AuthorTable author = AuthorTable.$;
+        AuthorTable source = getSqlClient().createBaseQuery(author)
+                .where(author.firstName().eq("Alex")).select(author).asBaseTable();
+        BookTable books = source.asTableEx().books();
+        jdbc(con -> Assertions.assertEquals(Collections.singletonList("Learning GraphQL"), getSqlClient().createQuery(source)
+                .select(books.name()).distinct().execute(con)));
+    }
+
+    @Test
+    public void testNestedSelectedTableReferenceJoin() {
+        BookTable book = BookTable.$;
+        BookTable source = getSqlClient().createBaseQuery(book)
+                .where(book.id().eq(Constants.learningGraphQLId3)).select(book).asBaseTable();
+        BookTable nested = getSqlClient().createBaseQuery(source).select(source).asBaseTable();
+        jdbc(con -> Assertions.assertEquals(Collections.singletonList("O'REILLY"), getSqlClient().createQuery(nested)
+                .select(nested.store().name()).execute(con)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSelectTable(boolean cte) {
+        BookStoreTable store = BookStoreTable.$;
+        ConfigurableBaseQuery<BookStoreTable> query = getSqlClient()
+                .createBaseQuery(store)
+                .where(store.name().eq("MANNING"))
+                .select(store);
+        BookStoreTable source = cte ? query.asCteBaseTable() : query.asBaseTable();
+        Assertions.assertSame(source, cte ? query.asCteBaseTable() : query.asBaseTable());
+        executeAndExpect(getSqlClient().createQuery(source).select(source.name()), ctx -> {
+            ctx.sql(cte ?
+                    "with tb_1_(c1) as (select tb_2_.NAME from BOOK_STORE tb_2_ where tb_2_.NAME = ?) " +
+                            "select tb_1_.c1 from tb_1_" :
+                    "select tb_1_.c1 from (select tb_2_.NAME c1 from BOOK_STORE tb_2_ where tb_2_.NAME = ?) tb_1_");
+            ctx.variables("MANNING");
+            ctx.rows("[\"MANNING\"]");
+        });
+    }
+
+    @Test
+    public void testSelectTableFromNestedUnion() {
+        BookStoreTable store = BookStoreTable.$;
+        BookStoreTable union = TypedBaseQuery.unionAll(
+                getSqlClient().createBaseQuery(store).where(store.name().eq("MANNING")).select(store),
+                getSqlClient().createBaseQuery(store).where(store.name().eq("O'REILLY")).select(store)
+        ).asBaseTable();
+        BookStoreTable nested = getSqlClient().createBaseQuery(union)
+                .where(union.name().eq("MANNING")).select(union).asBaseTable();
+        executeAndExpect(getSqlClient().createQuery(nested).select(nested.name()), ctx -> {
+            ctx.sql("select tb_1_.c1 from (select tb_2_.c1 c1 from (" +
+                    "select tb_3_.NAME c1 from BOOK_STORE tb_3_ where tb_3_.NAME = ? union all " +
+                    "select tb_4_.NAME c1 from BOOK_STORE tb_4_ where tb_4_.NAME = ?) tb_2_ " +
+                    "where tb_2_.c1 = ?) tb_1_");
+            ctx.variables("MANNING", "O'REILLY", "MANNING");
+            ctx.rows("[\"MANNING\"]");
+        });
+    }
+
+    @Test
+    public void testSelectedJoinedTableAndFetcher() {
+        BookStoreTable store = BookStoreTable.$;
+        BookTable books = getSqlClient().createBaseQuery(store)
+                .where(store.name().eq("MANNING"))
+                .select(store.asTableEx().books()).asBaseTable();
+        jdbc(con -> {
+            List<String> names = getSqlClient().createQuery(books).select(books.name()).execute(con);
+            Assertions.assertEquals(3, names.size());
+            Assertions.assertFalse(names.contains("Learning GraphQL"));
+        });
+        BookStoreTable source = getSqlClient().createBaseQuery(store)
+                .where(store.name().eq("MANNING")).select(store).asBaseTable();
+        jdbc(con -> {
+            List<BookStore> stores = getSqlClient().createQuery(source)
+                    .select(source.fetch(BookStoreFetcher.$.name())).execute(con);
+            Assertions.assertEquals(1, stores.size());
+            Assertions.assertEquals("MANNING", stores.get(0).name());
+        });
+    }
+
+    @Test
+    public void testUnusedSelectedTable() {
+        BookStoreTable store = BookStoreTable.$;
+        BookStoreTable source = getSqlClient().createBaseQuery(store)
+                .where(store.name().eq("MANNING")).select(store).asBaseTable();
+        executeAndExpect(getSqlClient().createQuery(source).select(Expression.constant(7)), ctx -> {
+            ctx.sql("select 7 from (select 1 as c0 from BOOK_STORE tb_2_ where tb_2_.NAME = ?) tb_1_");
+            ctx.rows("[7]");
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSelectedTablePreservesDistinctRows(boolean union) {
+        BookTable book = BookTable.$;
+        ConfigurableBaseQuery<BookTable> query = getSqlClient()
+                .createBaseQuery(book).where(book.name().eq("GraphQL in Action")).select(book);
+        BookTable source = union ? TypedBaseQuery.union(query, getSqlClient()
+                .createBaseQuery(book).where(book.name().eq("GraphQL in Action")).select(book)).asBaseTable() :
+                query.distinct().asBaseTable();
+        jdbc(con -> Assertions.assertEquals(3, getSqlClient().createQuery(source).select(source.name()).execute(con).size()));
+    }
+
+    @Test
+    public void testSelectedTableRecursiveCte() {
+        TreeNodeTable node = TreeNodeTable.$;
+        TreeNodeTable source = TypedBaseQuery.unionAllRecursively(
+                getSqlClient().createBaseQuery(node).where(node.parentId().isNull()).select(node),
+                ref -> getSqlClient().createBaseQuery(node, ref, (t, r) -> t.parentId().eq(r.id())).select(node)
+        ).asCteBaseTable();
+        jdbc(con -> Assertions.assertEquals(Collections.singletonList(2L), getSqlClient()
+                .createQuery(source).where(source.name().eq("Food")).select(source.id()).execute(con)));
+    }
 
     private static final BaseTableFactory<StoreStatisticsTable, StoreStatisticsTable>
             STORE_STATISTICS_FACTORY =
             BaseTableFactory.of(StoreStatisticsTable::new);
+
+    @Test
+    public void testRootlessBaseQuery() {
+        BaseTable2<NumericExpression<Integer>, StringExpression> baseTable = getSqlClient()
+                .createBaseQuery()
+                .addSelect(Expression.value(1))
+                .addSelect(Expression.value("rootless"))
+                .asBaseTable();
+        executeAndExpect(
+                getSqlClient()
+                        .createQuery(baseTable)
+                        .select(baseTable.get_1(), baseTable.get_2()),
+                ctx -> {
+                    ctx.sql(
+                            "select tb_1_.c1, tb_1_.c2 from (" +
+                                    "select cast(? as int) as c1, cast(? as varchar) as c2" +
+                                    ") tb_1_"
+                    );
+                    ctx.rows("[{\"_1\":1,\"_2\":\"rootless\"}]");
+                }
+        );
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testUnusedRootlessProjection(boolean cte) {
+        TypedBaseQuery<BaseTable1<StringExpression>> query = getSqlClient().createBaseQuery().addSelect(Expression.value("UNUSED"));
+        BaseTable1<StringExpression> source = cte ? query.asCteBaseTable() : query.asBaseTable();
+        executeAndExpect(getSqlClient().createQuery(source).select(Expression.constant(7)), ctx -> {
+            ctx.sql(cte ?
+                    "with tb_1_(c0) as (select 1) select 7 from tb_1_" :
+                    "select 7 from (select 1 as c0) tb_1_");
+            ctx.rows("[7]");
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"12.34", "-34.567", "0.000000000123456789", "123456789012345678901234567890.123456789"})
+    public void rootlessDecimalPreservesValue(String text) {
+        JSqlClient client = getSqlClient();
+        BigDecimal value = new BigDecimal(text);
+        BaseTable1<NumericExpression<BigDecimal>> source = client.createBaseQuery()
+                .addSelect(Expression.value(value)).asBaseTable();
+        jdbc(con -> {
+            BigDecimal actual = client.createQuery(source).select(source.get_1()).execute(con).get(0);
+            Assertions.assertEquals(0, value.compareTo(actual), actual::toString);
+        });
+    }
 
     @Test
     public void testNamedBaseTable() {

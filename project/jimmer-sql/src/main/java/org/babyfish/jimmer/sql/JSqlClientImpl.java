@@ -8,17 +8,18 @@ import org.babyfish.jimmer.meta.*;
 import org.babyfish.jimmer.sql.association.meta.AssociationProp;
 import org.babyfish.jimmer.sql.association.meta.AssociationType;
 import org.babyfish.jimmer.sql.ast.impl.EntitiesImpl;
+import org.babyfish.jimmer.sql.ast.impl.base.BaseTableProxies;
 import org.babyfish.jimmer.sql.ast.impl.base.BaseTableSymbols;
-import org.babyfish.jimmer.sql.ast.impl.mutation.AssociationsImpl;
-import org.babyfish.jimmer.sql.ast.impl.mutation.MutableDeleteImpl;
-import org.babyfish.jimmer.sql.ast.impl.mutation.MutableUpdateImpl;
+import org.babyfish.jimmer.sql.ast.impl.mutation.*;
 import org.babyfish.jimmer.sql.ast.impl.query.*;
 import org.babyfish.jimmer.sql.ast.impl.table.JWeakJoinLambdaFactory;
 import org.babyfish.jimmer.sql.ast.impl.table.WeakJoinHandle;
 import org.babyfish.jimmer.sql.ast.impl.table.WeakJoinLambda;
 import org.babyfish.jimmer.sql.ast.impl.util.JdbcOptionValidator;
 import org.babyfish.jimmer.sql.ast.mutation.MutableDelete;
+import org.babyfish.jimmer.sql.ast.mutation.MutableInsert;
 import org.babyfish.jimmer.sql.ast.mutation.MutableUpdate;
+import org.babyfish.jimmer.sql.ast.mutation.MutableUpsert;
 import org.babyfish.jimmer.sql.ast.query.MutableBaseQuery;
 import org.babyfish.jimmer.sql.ast.query.MutableRecursiveBaseQuery;
 import org.babyfish.jimmer.sql.ast.query.MutableRootQuery;
@@ -49,7 +50,6 @@ import org.babyfish.jimmer.sql.filter.impl.FilterManager;
 import org.babyfish.jimmer.sql.filter.impl.LogicalDeletedFilterProvider;
 import org.babyfish.jimmer.sql.loader.graphql.Loaders;
 import org.babyfish.jimmer.sql.loader.graphql.impl.LoadersImpl;
-import org.babyfish.jimmer.sql.meta.GeneratorContext;
 import org.babyfish.jimmer.sql.meta.*;
 import org.babyfish.jimmer.sql.runtime.*;
 import org.babyfish.jimmer.sql.transaction.Propagation;
@@ -470,12 +470,28 @@ class JSqlClientImpl implements JSqlClientImplementor {
 
     @Override
     public <T extends TableProxy<?>> MutableRootQuery<T> createQuery(T table) {
-        if (table instanceof TableEx<?>) {
+        if (table instanceof TableEx<?> && table.__baseTableOwner() == null) {
             throw new IllegalArgumentException("Top-level query does not support TableEx");
         }
         return new MutableRootQueryImpl<>(
                 this,
                 table,
+                ExecutionPurpose.QUERY,
+                FilterLevel.DEFAULT
+        );
+    }
+
+    @Override
+    public <SE, ST extends Table<SE>, TE, TT extends Table<TE>>
+    MutableRootQuery<AssociationTable<SE, ST, TE, TT>> createQuery(
+            AssociationTable<SE, ST, TE, TT> table
+    ) {
+        if (!(table instanceof TableProxy<?>)) {
+            throw new IllegalArgumentException("The argument \"table\" must be proxy");
+        }
+        return new MutableRootQueryImpl<>(
+                this,
+                (TableProxy<?>) table,
                 ExecutionPurpose.QUERY,
                 FilterLevel.DEFAULT
         );
@@ -492,8 +508,21 @@ class JSqlClientImpl implements JSqlClientImplementor {
     }
 
     @Override
+    public MutableBaseQuery createBaseQuery() {
+        return new MutableBaseQueryImpl(this);
+    }
+
+    @Override
     public MutableBaseQuery createBaseQuery(TableProxy<?> table) {
         return new MutableBaseQueryImpl(this, table);
+    }
+
+    @Override
+    public MutableBaseQuery createBaseQuery(AssociationTable<?, ?, ?, ?> table) {
+        if (!(table instanceof TableProxy<?>)) {
+            throw new IllegalArgumentException("The association table must be a table proxy");
+        }
+        return new MutableBaseQueryImpl(this, (TableProxy<?>) table);
     }
 
     @Override
@@ -503,7 +532,7 @@ class JSqlClientImpl implements JSqlClientImplementor {
 
     @SuppressWarnings("unchecked")
     @Override
-    public <T extends TableProxy<?>, R extends BaseTable> MutableRecursiveBaseQuery<R> createBaseQuery(
+    public <T extends TableProxy<?>, R extends TableLike<?>> MutableRecursiveBaseQuery<R> createBaseQuery(
             T table,
             RecursiveRef<R> recursiveRef,
             WeakJoin<T, R> weakJoinLambda
@@ -515,19 +544,23 @@ class JSqlClientImpl implements JSqlClientImplementor {
                 true,
                 (WeakJoin<TableLike<?>, TableLike<?>>) (WeakJoin<?, ?>) weakJoinLambda
         );
-        R recursiveTable = (R) BaseTableSymbols.of(recursiveRef, table, handle, JoinType.INNER);
+        R recursiveTable = BaseTableProxies.wrap(
+                BaseTableSymbols.of(recursiveRef, table, handle, JoinType.INNER)
+        );
         return new MutableRecursiveBaseQueryImpl<>(this, table, recursiveTable);
     }
 
     @SuppressWarnings("unchecked")
     @Override
-    public <T extends TableProxy<?>, R extends BaseTable> MutableRecursiveBaseQuery<R> createBaseQuery(
+    public <T extends TableProxy<?>, R extends TableLike<?>> MutableRecursiveBaseQuery<R> createBaseQuery(
             T table,
             RecursiveRef<R> recursiveRef,
             Class<? extends WeakJoin<T, R>> weakJoinType
     ) {
         WeakJoinHandle handle = WeakJoinHandle.of(weakJoinType);
-        R recursiveTable = (R) BaseTableSymbols.of(recursiveRef, table, handle, JoinType.INNER);
+        R recursiveTable = BaseTableProxies.wrap(
+                BaseTableSymbols.of(recursiveRef, table, handle, JoinType.INNER)
+        );
         return new MutableRecursiveBaseQueryImpl<>(this, table, recursiveTable);
     }
 
@@ -542,19 +575,24 @@ class JSqlClientImpl implements JSqlClientImplementor {
     }
 
     @Override
-    public <SE, ST extends Table<SE>, TE, TT extends Table<TE>>
-    MutableRootQuery<AssociationTable<SE, ST, TE, TT>> createAssociationQuery(
-            AssociationTable<SE, ST, TE, TT> table
+    public <S extends TableLike<?>> MutableInsert<S> createInsert(TableProxy<?> target, S source) {
+        return new MutableInsertImpl<>(this, target, source);
+    }
+
+    @Override
+    public <S extends TableLike<?>> MutableInsert<S> createInsert(
+            AssociationTable<?, ?, ?, ?> target,
+            S source
     ) {
-        if (!(table instanceof TableProxy<?>)) {
-            throw new IllegalArgumentException("The argument \"table\" must be proxy");
+        if (!(target instanceof TableProxy<?>)) {
+            throw new IllegalArgumentException("The association target must be a table proxy");
         }
-        return new MutableRootQueryImpl<>(
-                this,
-                (TableProxy<?>) table,
-                ExecutionPurpose.QUERY,
-                FilterLevel.DEFAULT
-        );
+        return new MutableInsertImpl<>(this, (TableProxy<?>) target, source);
+    }
+
+    @Override
+    public <S extends TableLike<?>> MutableUpsert<S> createUpsert(TableProxy<?> target, S source) {
+        return new MutableUpsertImpl<>(this, target, source);
     }
 
     @Override
@@ -1129,8 +1167,6 @@ class JSqlClientImpl implements JSqlClientImplementor {
                 IdOnlyTargetCheckingLevel.NONE;
 
         private boolean disableCircularDeleteDetection = false;
-
-        private boolean saveCommandPessimisticLock = false;
 
         private final Collection<DraftPreProcessor<?>> processors = new ArrayList<>();
 

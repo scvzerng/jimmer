@@ -119,13 +119,17 @@ class SaveReturningFactory {
             List<PropertyGetter> nullGetters,
             @Nullable SaveReturningUpdateCondition updateCondition,
             @Nullable Set<ImmutableProp> keyProps,
-            @Nullable Predicate userOptimisticLockPredicate,
+            @Nullable Predicate updateWherePredicate,
+            @Nullable Predicate optimisticLockPredicate,
             @Nullable PropertyGetter versionGetter,
             boolean fakeUpdate,
             boolean forceOneByOne
     ) {
         JSqlClientImplementor sqlClient = ctx.options.getSqlClient();
         if (!sqlClient.getDialect().isUpdateByValuesReturningSupported()) {
+            return null;
+        }
+        if (updateWherePredicate != null) {
             return null;
         }
         List<PropertyGetter> customTargetGetters = customTargetGetters(assignments);
@@ -136,7 +140,9 @@ class SaveReturningFactory {
                 shape,
                 entities,
                 false,
-                customTargetGetters
+                customTargetGetters,
+                false,
+                false
         );
         if (basic == null ||
                 fakeUpdate ||
@@ -167,7 +173,7 @@ class SaveReturningFactory {
         SaveReturningMatchMode matchMode;
         if (keyProps != null) {
             matchMode = SaveReturningMatchMode.KEY;
-            matchGetters = propertyGetters(sqlClient, keyProps);
+            matchGetters = propertyGetters(sqlClient, MutationKeys.matchingKeyProps(shape.getType(), keyProps));
             if (matchGetters == null) {
                 return null;
             }
@@ -243,18 +249,18 @@ class SaveReturningFactory {
                     discriminatorGuardValue
             );
         }
-        if (userOptimisticLockPredicate != null) {
-            SaveReturningUpdateCondition userOptimisticLockCondition =
-                    SaveReturningUpdateCondition.userOptimisticLock(
+        if (optimisticLockPredicate != null) {
+            SaveReturningUpdateCondition optimisticLockCondition =
+                    SaveReturningUpdateCondition.fromPredicate(
                             sqlClient,
-                            userOptimisticLockPredicate
+                            optimisticLockPredicate
                     );
-            if (userOptimisticLockCondition == null) {
+            if (optimisticLockCondition == null) {
                 return null;
             }
             updateCondition = SaveReturningUpdateCondition.and(
                     updateCondition,
-                    userOptimisticLockCondition
+                    optimisticLockCondition
             );
         }
         if (updateCondition != null) {
@@ -312,22 +318,27 @@ class SaveReturningFactory {
             @Nullable LogicalDeletedInfo conflictPredicate,
             List<SaveAssignment> assignments,
             boolean ignoreUpdate,
-            @Nullable Predicate userOptimisticLockPredicate,
+            @Nullable Predicate updateWherePredicate,
+            @Nullable Predicate optimisticLockPredicate,
             @Nullable PropertyGetter versionGetter,
             boolean fakeUpdate,
             boolean forceOneByOne
     ) {
         JSqlClientImplementor sqlClient = ctx.options.getSqlClient();
-        if (!sqlClient.getDialect().isUpsertSupported()) {
+        if (!sqlClient.getDialect().isUpsertSupported() || !sqlClient.getDialect().isUpsertReturningSupported()) {
             return null;
         }
         List<PropertyGetter> requiredReturningGetters = customTargetGetters(assignments);
+        boolean matchByKey = conflictGetters.stream().noneMatch(getter -> getter.prop().isId());
+        boolean resolveIdByKey = matchByKey && !batch.shape().getIdGetters().isEmpty();
         SaveReturningBasic basic = basic(
                 ctx,
                 batch.shape(),
                 batch.entities(),
                 generatedIdProp != null,
-                requiredReturningGetters
+                requiredReturningGetters,
+                updateWherePredicate != null,
+                resolveIdByKey
         );
         if (basic == null ||
                 versionGetter != null ||
@@ -342,8 +353,12 @@ class SaveReturningFactory {
                         Collections.emptyList() :
                         upsertKnownSourceGetters(insertedGetters, assignments, ignoreUpdate)
         );
-        if (returningFetcherProps.isEmpty() && generatedIdProp == null) {
+        if (returningFetcherProps.isEmpty() && generatedIdProp == null && updateWherePredicate == null && !resolveIdByKey) {
             return null;
+        }
+        if (resolveIdByKey && tableType.getVersionProp() != null) {
+            returningFetcherProps = new ArrayList<>(returningFetcherProps);
+            addProp(returningFetcherProps, tableType.getVersionProp());
         }
         if (generatedIdProp != null && generatedIdProp.isEmbedded(EmbeddedLevel.SCALAR)) {
             return null;
@@ -354,7 +369,7 @@ class SaveReturningFactory {
         }
         List<PropertyGetter> matchGetters;
         SaveReturningMatchMode matchMode;
-        if (batch.shape().getIdGetters().isEmpty()) {
+        if (matchByKey) {
             matchMode = SaveReturningMatchMode.KEY;
             matchGetters = conflictGetters;
         } else {
@@ -380,7 +395,8 @@ class SaveReturningFactory {
                 conflictPredicate,
                 assignments,
                 ignoreUpdate,
-                fakeUpdate
+                // Returning existing fields needs a matched row even when its id is already supplied.
+                fakeUpdate || resolveIdByKey || !returningFetcherProps.isEmpty()
         );
         List<SaveReturningColumnValue> sourceValues = new ArrayList<>(upsertSourceValues(
                 sqlClient,
@@ -400,17 +416,30 @@ class SaveReturningFactory {
             }
         }
         SaveReturningUpdateCondition updateCondition = null;
-        if (userOptimisticLockPredicate != null) {
-            if (!sqlClient.getDialect().isUpsertWithOptimisticLockSupported()) {
+        if (updateWherePredicate != null) {
+            if (!sqlClient.getDialect().isUpsertWithUpdateWhereSupported()) {
                 return null;
             }
-            updateCondition = SaveReturningUpdateCondition.userOptimisticLock(
+            updateCondition = SaveReturningUpdateCondition.fromPredicate(
                     sqlClient,
-                    userOptimisticLockPredicate
+                    updateWherePredicate
             );
             if (updateCondition == null || !updateCondition.isSourceValueReady(sourceValues)) {
                 return null;
             }
+        }
+        if (optimisticLockPredicate != null) {
+            if (!sqlClient.getDialect().isUpsertWithOptimisticLockSupported()) {
+                return null;
+            }
+            SaveReturningUpdateCondition optimisticLockCondition = SaveReturningUpdateCondition.fromPredicate(
+                    sqlClient,
+                    optimisticLockPredicate
+            );
+            if (optimisticLockCondition == null || !optimisticLockCondition.isSourceValueReady(sourceValues)) {
+                return null;
+            }
+            updateCondition = SaveReturningUpdateCondition.and(updateCondition, optimisticLockCondition);
         }
         SaveReturningColumns returning = returningColumns(
                 sqlClient,
@@ -454,19 +483,27 @@ class SaveReturningFactory {
             Shape shape,
             EntityCollection<DraftSpi> entities,
             boolean idWillBeLoadedByDml,
-            List<PropertyGetter> requiredReturningGetters
+            List<PropertyGetter> requiredReturningGetters,
+            boolean acceptanceRequired,
+            boolean keyIdRequired
     ) {
-        if (!ctx.options.isSaveReturningEnabled()) {
+        boolean resultRequired = acceptanceRequired || keyIdRequired;
+        if (!ctx.options.isSaveReturningEnabled() && !resultRequired) {
             return null;
         }
-        if (ctx.path.getParent() != null || ctx.trigger != null || ctx.fetcher == null) {
+        boolean nested = ctx.path.getParent() != null;
+        if (nested && !keyIdRequired || ctx.trigger != null || ctx.fetcher == null && !resultRequired) {
             return null;
         }
         JSqlClientImplementor sqlClient = ctx.options.getSqlClient();
         LogicalDeletedBehavior logicalDeletedBehavior = sqlClient.getFilters().getBehavior(shape.getType());
         LogicalDeletedInfo logicalDeletedInfo = logicalDeletedInfo(shape.getType(), logicalDeletedBehavior);
-        Fetcher<?> fetcher = ctx.fetcher;
-        if (!isFetchRequired(ctx, fetcher, entities, idWillBeLoadedByDml) &&
+        // Cascades need the matched id for linking; fetching their other properties remains a separate concern.
+        Fetcher<?> fetcher = !nested && ctx.fetcher != null ?
+                ctx.fetcher :
+                new org.babyfish.jimmer.sql.fetcher.impl.FetcherImpl<>(shape.getType().getJavaClass());
+        if (!resultRequired &&
+                !isFetchRequired(ctx, fetcher, entities, idWillBeLoadedByDml) &&
                 !isReturningRequiredByFetcher(
                         fetcher,
                         shape.getType(),
