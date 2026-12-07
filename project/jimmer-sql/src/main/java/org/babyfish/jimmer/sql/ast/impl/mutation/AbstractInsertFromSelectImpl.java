@@ -1598,9 +1598,24 @@ abstract class AbstractInsertFromSelectImpl<S extends TableLike<?>>
                 for (Target conflictTarget : nativeConflictTargets()) {
                     Assignment assignment = assignments.get(conflictTarget);
                     builder.separator();
-                    renderTarget(builder, conflictTarget, targetAlias);
-                    builder.sql(" = ");
-                    renderExpression(builder, assignment.insertSource, false);
+                    // 🚩 **可空冲突列用 NULL 安全比较** ——
+                    //    `a = b` 在 a 为 null 时恒不成立 ⇒ MERGE 匹配不到 ⇒ 每次都走 insert 分支。
+                    //    而库侧的唯一约束（SqlServer 的唯一索引）把 NULL 视作相等 ⇒ 语义要对齐。
+                    if (conflictTarget.prop.isNullable() && isNullableConflictTargetSupported()) {
+                        builder.sql("(");
+                        renderTarget(builder, conflictTarget, targetAlias);
+                        builder.sql(" = ");
+                        renderExpression(builder, assignment.insertSource, false);
+                        builder.sql(" or (");
+                        renderTarget(builder, conflictTarget, targetAlias);
+                        builder.sql(" is null and ");
+                        renderExpression(builder, assignment.insertSource, false);
+                        builder.sql(" is null))");
+                    } else {
+                        renderTarget(builder, conflictTarget, targetAlias);
+                        builder.sql(" = ");
+                        renderExpression(builder, assignment.insertSource, false);
+                    }
                 }
             });
             return this;
@@ -1691,6 +1706,26 @@ abstract class AbstractInsertFromSelectImpl<S extends TableLike<?>>
                 throw new IllegalStateException("No returning selections are available");
             }
             renderReturningSelections(builder(), returningSelections);
+            return this;
+        }
+
+        @Override
+        public InsertFromSelectContext appendReturning(String prefix) {
+            if (returningSelections == null) {
+                throw new IllegalStateException("No returning selections are available");
+            }
+            SqlBuilder builder = builder();
+            builder.enter(SqlBuilder.ScopeType.COMMA);
+            for (Selection<?> selection : returningSelections) {
+                Target target = Target.of(
+                        (PropExpression<?>) selection,
+                        getSqlClient().getMetadataStrategy()
+                );
+                builder.separator();
+                builder.sql(prefix);
+                renderTarget(builder, target, null);
+            }
+            builder.leave();
             return this;
         }
 

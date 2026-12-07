@@ -223,6 +223,24 @@ public class SqlServerDialect extends DefaultDialect {
     }
 
     @Override
+    public InsertFromSelectRenderer getInsertFromSelectRenderer() {
+        return InsertFromSelectRenderers.SQLSERVER;
+    }
+
+    /**
+     * 支持「冲突列可空」的 upsert
+     *
+     * <p>SQL Server 的唯一索引<b>把 NULL 当成相等</b>（null not distinct），
+     * 所以「唯一键冲突」在库侧成立；但 MERGE 的 ON 子句若写成 {@code a = b}，
+     * 遇到 NULL 永远不成立 ⇒ 匹配不到 ⇒ 每次都走 insert 分支。
+     * 渲染时对可空列用 NULL 安全比较 ⇒ 与库侧语义对齐 ⇒ 开关可以打开。</p>
+     */
+    @Override
+    public boolean isUpsertWithNullableKeySupported() {
+        return true;
+    }
+
+    @Override
     public void renderForUpdate(AbstractSqlBuilder<?> builder, ForUpdate forUpdate) {
         if (forUpdate.getLockMode() != LockMode.UPDATE) {
             throw new IllegalArgumentException("SqlServer only supports LockMode.UPDATE");

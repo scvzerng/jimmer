@@ -14,6 +14,10 @@ final class InsertFromSelectRenderers {
 
     static final InsertFromSelectRenderer MYSQL = new MySqlRenderer();
 
+    static final InsertFromSelectRenderer SQLSERVER = new SqlServerRenderer();
+
+    static final InsertFromSelectRenderer ORACLE = new OracleRenderer();
+
     private InsertFromSelectRenderers() {
     }
 
@@ -188,9 +192,7 @@ final class InsertFromSelectRenderers {
         }
     }
 
-    private static class MySqlRenderer implements InsertFromSelectRenderer {
-
-        @Override
+    private static class MySqlRenderer implements InsertFromSelectRenderer {        @Override
         public boolean isSupported(InsertFromSelectContext ctx) {
             if (ctx.hasReturning()) {
                 return false;
@@ -228,6 +230,148 @@ final class InsertFromSelectRenderers {
                 ctx.separator().appendFakeUpdateAssignment(false, false);
             }
             ctx.leave();
+        }
+    }
+
+    /**
+     * SQL Server 的 upsert —— 原生 {@code MERGE}
+     *
+     * <p>一条语句完成「按冲突键定位 → 命中就更新 → 没命中就插入」，
+     * 并用 {@code OUTPUT} 把改完的行返回 ⇒ 原子性由数据库保证。</p>
+     *
+     * <p>🚩 MERGE 语句必须以分号结束 —— 不加分号 SqlServer 直接报错
+     * 「A MERGE statement must be terminated by a semi-colon.」</p>
+     */
+    private static class SqlServerRenderer implements InsertFromSelectRenderer {
+
+        @Override
+        public boolean isSupported(InsertFromSelectContext ctx) {
+            if (ctx.getMode() == InsertFromSelectMode.INSERT) {
+                return DEFAULT.isSupported(ctx);
+            }
+            return ctx.isNullableConflictTargetSupported();
+        }
+
+        @Override
+        public void render(InsertFromSelectContext ctx) {
+            if (ctx.getMode() == InsertFromSelectMode.INSERT) {
+                DEFAULT.render(ctx);
+                return;
+            }
+            ctx.sql("merge into ")
+                    .appendTableName()
+                    .sql(" ")
+                    .appendTargetAlias()
+                    .sql(" using ")
+                    .appendSourceTable()
+                    .sql(" on ")
+                    .enter(AbstractSqlBuilder.ScopeType.AND)
+                    .appendConflictCondition();
+            if (ctx.hasConflictPredicate()) {
+                ctx.separator().appendConflictPredicate(true);
+            }
+            ctx.leave();
+            if (ctx.getMode() == InsertFromSelectMode.UPSERT) {
+                ctx.sql(" when matched");
+                if (ctx.hasUpdatePredicates()) {
+                    ctx.sql(" and ")
+                            .enter(AbstractSqlBuilder.ScopeType.AND)
+                            .appendUpdatePredicates(null, null)
+                            .leave();
+                }
+                ctx.sql(" then update set ").enter(AbstractSqlBuilder.ScopeType.COMMA);
+                if (ctx.hasUpdateAssignments()) {
+                    ctx.appendUpdateAssignments(true, null, null);
+                } else {
+                    ctx.separator().appendFakeUpdateAssignment(true, true);
+                }
+                ctx.leave();
+            }
+            ctx.sql(" when not matched then insert")
+                    .enter(AbstractSqlBuilder.ScopeType.TUPLE)
+                    .appendInsertColumns()
+                    .leave()
+                    .enter(AbstractSqlBuilder.ScopeType.VALUES)
+                    .enter(AbstractSqlBuilder.ScopeType.TUPLE)
+                    .appendInsertValues()
+                    .leave()
+                    .leave();
+            if (ctx.hasReturning()) {
+                ctx.sql(" output ").appendReturning("inserted.");
+            }
+            // 🚩 SqlServer 的 MERGE 必须以分号结束
+            ctx.sql(";");
+        }
+    }
+
+    /**
+     * Oracle 的 upsert —— 原生 {@code MERGE}
+     *
+     * <p>🚩 source 子查询要把列名写进 select 列表（{@code select ? as C1 from dual}）——
+     * Oracle 的 USING 不支持「派生表 + 列别名列表」，而 ON 子句必须按列名引用 source 的列。</p>
+     *
+     * <p>🚩 ON 子句要加括号 —— Oracle 的 MERGE 要求 {@code on (条件)}。</p>
+     *
+     * <p>🚩 Oracle 的 MERGE 不支持 RETURNING 结果集 ⇒ 带 returning 时退回物化计划。</p>
+     */
+    private static class OracleRenderer implements InsertFromSelectRenderer {
+
+        @Override
+        public boolean isSupported(InsertFromSelectContext ctx) {
+            if (ctx.getMode() == InsertFromSelectMode.INSERT) {
+                return DEFAULT.isSupported(ctx);
+            }
+            if (ctx.hasReturning()) {
+                return false;
+            }
+            return ctx.isNullableConflictTargetSupported();
+        }
+
+        @Override
+        public void render(InsertFromSelectContext ctx) {
+            if (ctx.getMode() == InsertFromSelectMode.INSERT) {
+                DEFAULT.render(ctx);
+                return;
+            }
+            ctx.sql("merge into ")
+                    .appendTableName()
+                    .sql(" ")
+                    .appendTargetAlias()
+                    .sql(" using ")
+                    .appendSourceSelect()
+                    .sql(" tb_2_ on (")
+                    .enter(AbstractSqlBuilder.ScopeType.AND)
+                    .appendConflictCondition();
+            if (ctx.hasConflictPredicate()) {
+                ctx.separator().appendConflictPredicate(true);
+            }
+            ctx.leave();
+            ctx.sql(")");
+            if (ctx.getMode() == InsertFromSelectMode.UPSERT) {
+                ctx.sql(" when matched");
+                if (ctx.hasUpdatePredicates()) {
+                    ctx.sql(" and ")
+                            .enter(AbstractSqlBuilder.ScopeType.AND)
+                            .appendUpdatePredicates(null, null)
+                            .leave();
+                }
+                ctx.sql(" then update set ").enter(AbstractSqlBuilder.ScopeType.COMMA);
+                if (ctx.hasUpdateAssignments()) {
+                    ctx.appendUpdateAssignments(true, null, null);
+                } else {
+                    ctx.separator().appendFakeUpdateAssignment(true, true);
+                }
+                ctx.leave();
+            }
+            ctx.sql(" when not matched then insert")
+                    .enter(AbstractSqlBuilder.ScopeType.TUPLE)
+                    .appendInsertColumns()
+                    .leave()
+                    .enter(AbstractSqlBuilder.ScopeType.VALUES)
+                    .enter(AbstractSqlBuilder.ScopeType.TUPLE)
+                    .appendInsertValues()
+                    .leave()
+                    .leave();
         }
     }
 }

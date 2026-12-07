@@ -106,4 +106,17 @@ public interface InsertFromSelectContext {
     );
 
     InsertFromSelectContext appendReturning();
+
+    /**
+     * Append the returning columns with a prefix (eg. {@code inserted.} for SqlServer's
+     * {@code OUTPUT} clause, where the changed row is addressed by the pseudo-table
+     * {@code inserted} / {@code deleted}).
+     */
+    default InsertFromSelectContext appendReturning(String prefix) {
+        throw new UnsupportedOperationException(
+                "The returning clause with prefix is not supported by \"" +
+                        getClass().getName() +
+                        "\""
+        );
+    }
 }

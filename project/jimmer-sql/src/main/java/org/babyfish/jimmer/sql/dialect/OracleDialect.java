@@ -308,6 +308,22 @@ public class OracleDialect extends DefaultDialect {
     }
 
     @Override
+    public InsertFromSelectRenderer getInsertFromSelectRenderer() {
+        return InsertFromSelectRenderers.ORACLE;
+    }
+
+    /**
+     * 支持「冲突列可空」的 upsert
+     *
+     * <p>Oracle 的唯一索引把 NULL 当成相等（null not distinct），
+     * 与 SqlServer 一样 ⇒ 渲染时对可空冲突列用 NULL 安全比较。</p>
+     */
+    @Override
+    public boolean isUpsertWithNullableKeySupported() {
+        return true;
+    }
+
+    @Override
     public void renderForUpdate(AbstractSqlBuilder<?> builder, ForUpdate forUpdate) {
         if (forUpdate.getLockMode() != LockMode.UPDATE) {
             throw new IllegalArgumentException(
