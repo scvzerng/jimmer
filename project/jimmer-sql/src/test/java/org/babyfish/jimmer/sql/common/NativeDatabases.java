@@ -64,6 +64,11 @@ public class NativeDatabases {
 
     public static final DataSource ORACLE_DATA_SOURCE;
 
+    private static String env(String name, String defaultValue) {
+        String value = System.getenv(name);
+        return value != null && !value.isEmpty() ? value : defaultValue;
+    }
+
     private static String sqliteUrl() {
         String worker = System.getProperty("org.gradle.test.worker");
         return "jdbc:sqlite:./build/sqlite" +
@@ -90,7 +95,7 @@ public class NativeDatabases {
         }
         Class<?> oracleDriverClass;
         try {
-            oracleDriverClass = Class.forName("oracle.jdbc.driver.OracleDriver");
+            oracleDriverClass = Class.forName("oracle.jdbc.OracleDriver");
         } catch (ClassNotFoundException ex) {
             oracleDriverClass = null;
         }
@@ -105,9 +110,9 @@ public class NativeDatabases {
             }
             ORACLE_DATA_SOURCE = new SimpleDriverDataSource(
                     driver,
-                    "jdbc:oracle:thin:@//DESKTOP-O2AON5I:1521/orcl",
-                    "jimmer",
-                    "123456"
+                    env("JIMMER_ORACLE_URL", "jdbc:oracle:thin:@//localhost:1521/FREEPDB1"),
+                    env("JIMMER_ORACLE_USER", "jimmer"),
+                    env("JIMMER_ORACLE_PASSWORD", "123456")
             );
         } else {
             ORACLE_DATA_SOURCE = null;

@@ -34,6 +34,7 @@ dependencies {
     testImplementation(libs.h2)
     testImplementation(libs.mysql.connector.java)
     testImplementation(libs.postgresql)
+    testImplementation(libs.oracle)
     testImplementation(libs.sqlite)
     testImplementation(libs.sqlserver)
     testImplementation(libs.kafka.connect.api)

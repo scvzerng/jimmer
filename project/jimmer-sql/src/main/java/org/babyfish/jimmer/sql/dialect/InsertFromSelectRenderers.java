@@ -338,8 +338,8 @@ final class InsertFromSelectRenderers {
                     .sql(" ")
                     .appendTargetAlias()
                     .sql(" using ")
-                    .appendSourceSelect()
-                    .sql(" tb_2_ on (")
+                    .appendSourceTable()
+                    .sql(" on (")
                     .enter(AbstractSqlBuilder.ScopeType.AND)
                     .appendConflictCondition();
             if (ctx.hasConflictPredicate()) {
