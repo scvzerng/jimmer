@@ -19,6 +19,11 @@ public class OracleDialect extends DefaultDialect {
     public static final String OPTIMIZE_CORE_ROW_NUMBER_ALIAS = "optimize_rn__";
 
     @Override
+    public GeoSupport getGeoSupport() {
+        return GeoSupports.ORACLE;
+    }
+
+    @Override
     public void paginate(PaginationContext ctx) {
         long offset = ctx.getOffset();
         int limit = ctx.getLimit();

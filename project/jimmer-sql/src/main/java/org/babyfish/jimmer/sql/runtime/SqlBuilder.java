@@ -518,7 +518,7 @@ public class SqlBuilder extends AbstractSqlBuilder<SqlBuilder> {
         }
         preAppend();
         builder.append(
-                sqlClient().getDialect().jdbcParameter(
+                sqlClient().getDialect().nullJdbcParameter(
                         finalValue.getType()
                 )
         );

@@ -56,16 +56,31 @@ public class DefaultExecutor implements Executor {
                 parameterIndex.get();
             } else if (variable instanceof DbLiteral) {
                 DbLiteral literal = (DbLiteral) variable;
-                literal.setParameter(
-                        stmt,
-                        parameterIndex,
-                        sqlClient
-                );
+                if (literal.getType() == GeoPoint.class) {
+                    // 空间列的 null 由方言决定怎么绑 —— Oracle 的对象类型列要带类型名
+                    sqlClient.getDialect().getGeoSupport().setNull(stmt, parameterIndex.get());
+                } else {
+                    literal.setParameter(
+                            stmt,
+                            parameterIndex,
+                            sqlClient
+                    );
+                }
             } else if (variable instanceof TypedList<?>) {
                 TypedList<?> typedList = (TypedList<?>) variable;
                 stmt.setArray(
                         parameterIndex.get(),
                         stmt.getConnection().createArrayOf(typedList.getSqlElementType(), typedList.toArray())
+                );
+            } else if (variable instanceof GeoPoint) {
+                // 空间点由方言决定绑什么：能吃驱动原生对象的库给原生对象，
+                // 只能吃文本的库给 WKT 文本（占位符已由 Dialect.jdbcParameter 包成库侧函数）。
+                stmt.setObject(
+                        parameterIndex.get(),
+                        sqlClient.getDialect().getGeoSupport().toJdbcValue(
+                                (GeoPoint) variable,
+                                stmt.getConnection()
+                        )
                 );
             } else {
                 stmt.setObject(parameterIndex.get(), variable);

@@ -170,6 +170,10 @@ public class ReaderManager {
     }
 
     private Reader<?> scalarReader(Class<?> type) {
+        // 🚩 内置空间类型不经过标量提供者 —— 读回什么形状是各驱动的事，由方言的 GeoSupport 归一
+        if (type == GeoPoint.class) {
+            return sqlClient.getDialect().unknownReader(GeoPoint.class);
+        }
         ScalarProvider<?, ?> scalarProvider = sqlClient.getScalarProvider(type);
         if (scalarProvider != null) {
             return scalarProviderReader(scalarProvider);

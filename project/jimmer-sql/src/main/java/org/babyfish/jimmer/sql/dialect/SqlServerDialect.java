@@ -15,6 +15,11 @@ import java.util.UUID;
 public class SqlServerDialect extends DefaultDialect {
 
     @Override
+    public GeoSupport getGeoSupport() {
+        return GeoSupports.SQL_SERVER;
+    }
+
+    @Override
     public boolean isTupleSupported() {
         return false;
     }

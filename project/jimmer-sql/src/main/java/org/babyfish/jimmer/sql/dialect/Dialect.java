@@ -9,6 +9,7 @@ import org.babyfish.jimmer.sql.ast.impl.value.ValueGetter;
 import org.babyfish.jimmer.sql.collection.TypedList;
 import org.babyfish.jimmer.sql.exception.ExecutionException;
 import org.babyfish.jimmer.sql.meta.SqlTypeStrategy;
+import org.babyfish.jimmer.sql.runtime.GeoPoint;
 import org.babyfish.jimmer.sql.runtime.Reader;
 import org.jetbrains.annotations.Nullable;
 
@@ -22,8 +23,29 @@ public interface Dialect extends SqlTypeStrategy {
 
     String FAKE_UPDATE_COMMENT = "/* fake update to return all ids */";
 
+    /**
+     * 空间类型（{@link org.babyfish.jimmer.sql.runtime.GeoPoint}）的读写支持。
+     *
+     * <p>方言只需要覆写本方法 —— 写入占位符包装、null 的 JDBC 类型、读回原生形状
+     * 这三件事都由它提供，{@link #jdbcParameter(Class)} /
+     * {@link #resolveJdbcType(Class)} / {@link #unknownReader(Class)}
+     * 会自动转给它。</p>
+     */
+    default GeoSupport getGeoSupport() {
+        return GeoSupports.TEXT;
+    }
+
     default String jdbcParameter(Class<?> sqlType) {
-        return "?";
+        return sqlType == GeoPoint.class ? getGeoSupport().jdbcParameter() : "?";
+    }
+
+    /**
+     * 写 null 时的占位符形态 —— 空间类型由 {@link GeoSupport#nullJdbcParameter()} 决定，
+     * 因为不是每个库都接受把 null 喂给写非 null 时的包装函数（Oracle 的
+     * {@code SDO_GEOMETRY(NULL, 4326)} 会抛 NPE）。
+     */
+    default String nullJdbcParameter(Class<?> sqlType) {
+        return sqlType == GeoPoint.class ? getGeoSupport().nullJdbcParameter() : jdbcParameter(sqlType);
     }
 
     void paginate(PaginationContext ctx);
@@ -177,11 +199,11 @@ public interface Dialect extends SqlTypeStrategy {
     }
 
     default int resolveJdbcType(Class<?> sqlType) {
-        return Types.OTHER;
+        return sqlType == GeoPoint.class ? getGeoSupport().jdbcType() : Types.OTHER;
     }
 
     default Reader<?> unknownReader(Class<?> sqlType) {
-        return null;
+        return sqlType == GeoPoint.class ? getGeoSupport().reader() : null;
     }
 
     default String transCacheOperatorTableDDL() {

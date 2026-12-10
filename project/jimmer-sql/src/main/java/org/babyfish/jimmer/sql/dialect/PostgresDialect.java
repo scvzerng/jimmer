@@ -20,6 +20,11 @@ import java.util.function.IntSupplier;
 public class PostgresDialect extends DefaultDialect {
 
     @Override
+    public GeoSupport getGeoSupport() {
+        return GeoSupports.POSTGRES;
+    }
+
+    @Override
     public InsertFromSelectRenderer getInsertFromSelectRenderer() {
         return InsertFromSelectRenderers.POSTGRES;
     }
@@ -79,7 +84,7 @@ public class PostgresDialect extends DefaultDialect {
         if (sqlType == PGobject.class) {
             return PG_OBJECT_READER;
         }
-        return null;
+        return super.unknownReader(sqlType);
     }
 
     @Override
