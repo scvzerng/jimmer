@@ -88,9 +88,19 @@ public interface InsertFromSelectContext {
      * Append update assignments. When {@code insertedValuePrefix} is non-null,
      * source expressions are replaced by the corresponding inserted column,
      * wrapped by the supplied prefix and suffix.
+     *
+     * <p>The target alias is controlled separately for the assigned column and
+     * for the right-hand side, because several dialects forbid qualifying the
+     * assigned column while still requiring the target alias on the right-hand
+     * side to keep it unambiguous: PostgreSQL rejects a qualified
+     * {@code SET} target with {@code SET target columns cannot be qualified
+     * with the relation name}, and rejects an unqualified right-hand side with
+     * {@code column reference "…" is ambiguous} (the target row and the
+     * {@code excluded} pseudo-table both carry that column).</p>
      */
     InsertFromSelectContext appendUpdateAssignments(
-            boolean targetAlias,
+            boolean leftTargetAlias,
+            boolean rightTargetAlias,
             @Nullable String insertedValuePrefix,
             @Nullable String insertedValueSuffix
     );

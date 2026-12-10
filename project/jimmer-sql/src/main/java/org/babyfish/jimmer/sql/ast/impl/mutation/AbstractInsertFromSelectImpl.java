@@ -320,6 +320,24 @@ abstract class AbstractInsertFromSelectImpl<S extends TableLike<?>>
         if (hasOutReturningParameter(sql.get_2())) {
             return executeReturningViaOutParameter(con, sql, selections, tupleCreator);
         }
+        if (getSqlClient().getDialect().getInsertFromSelectRenderer().isMultiStatement()) {
+            // 🚩 **只有「渲染器声明自己产出多语句」的方言走这条**（目前只有 MySQL 的
+            //    upsert-returning —— 它没有 RETURNING，渲染成「upsert; select」）——
+            //    第一条只回 OK 包，executeQuery() 会抛「不产生结果集」，
+            //    所以这里用 execute() + getMoreResults() 跳到第一个结果集。
+            //    其它方言（PG / SQL Server 走结果集，Oracle 走 OUT 参数）都不受影响。
+            return Selectors.selectMulti(
+                    getSqlClient(),
+                    con,
+                    sql.get_1(),
+                    sql.get_2(),
+                    sql.get_3(),
+                    selections,
+                    tupleCreator,
+                    ExecutionPurpose.command(QueryReason.NONE),
+                    JdbcOptions.EMPTY
+            );
+        }
         return Selectors.select(
                 getSqlClient(),
                 con,
@@ -1473,16 +1491,6 @@ abstract class AbstractInsertFromSelectImpl<S extends TableLike<?>>
         return targets;
     }
 
-    private List<Assignment> updateAssignments() {
-        List<Assignment> list = new ArrayList<>();
-        for (Assignment assignment : assignments.values()) {
-            if (assignment.updateExpression != null) {
-                list.add(assignment);
-            }
-        }
-        return list;
-    }
-
     private Target fakeUpdateTarget() {
         ImmutableProp prop = ((ImmutableTypeImplementor) getType()).getFakeUpdateProp();
         if (prop == null) {
@@ -1492,6 +1500,16 @@ abstract class AbstractInsertFromSelectImpl<S extends TableLike<?>>
             throw unsupported("fake update column selection");
         }
         return Target.of(((Table<?>) getTable()).get(prop), getSqlClient().getMetadataStrategy());
+    }
+
+    private List<Assignment> updateAssignments() {
+        List<Assignment> list = new ArrayList<>();
+        for (Assignment assignment : assignments.values()) {
+            if (assignment.updateExpression != null) {
+                list.add(assignment);
+            }
+        }
+        return list;
     }
 
     private void renderTargets(SqlBuilder builder, Collection<Target> targets, @Nullable String prefix) {
@@ -1778,29 +1796,92 @@ abstract class AbstractInsertFromSelectImpl<S extends TableLike<?>>
 
         @Override
         public InsertFromSelectContext appendUpdateAssignments(
-                boolean targetAlias,
+                boolean leftTargetAlias,
+                boolean rightTargetAlias,
                 @Nullable String insertedValuePrefix,
                 @Nullable String insertedValueSuffix
         ) {
             SqlBuilder builder = builder();
-            withSourceScope(insertedValueReplacements(insertedValuePrefix, insertedValueSuffix), () -> {
-                String targetPrefix = targetAlias ? targetAlias(builder) : null;
-                for (Assignment assignment : updateAssignments()) {
-                    builder.separator();
-                    renderTarget(builder, assignment.target, targetPrefix);
-                    builder.sql(" = ");
-                    if (insertedValuePrefix != null && assignment.updateExpression == assignment.insertSource) {
-                        builder.sql(insertedValuePrefix);
-                        renderTarget(builder, assignment.target, null);
-                        if (insertedValueSuffix != null) {
-                            builder.sql(insertedValueSuffix);
+            // 🚩 **左右两侧各管各的** —— 左值按 leftTargetAlias 决定带不带表前缀；
+            //    右值里引用目标表的列在 rightTargetAlias 为 false 时用「mutation 表达式替换」
+            //    映射成不带别名的列名（push / pop 成对，作用域只在这段渲染内）。
+            Map<Object, String> replacements = rightTargetAlias ?
+                    Collections.emptyMap() :
+                    targetAliasReplacements();
+            if (!replacements.isEmpty()) {
+                builder.pushMutationExpressionMap(replacements);
+            }
+            try {
+                withSourceScope(insertedValueReplacements(insertedValuePrefix, insertedValueSuffix), () -> {
+                    String targetPrefix = leftTargetAlias ? targetAlias(builder) : null;
+                    for (Assignment assignment : updateAssignments()) {
+                        builder.separator();
+                        renderTarget(builder, assignment.target, targetPrefix);
+                        builder.sql(" = ");
+                        if (insertedValuePrefix != null && assignment.updateExpression == assignment.insertSource) {
+                            builder.sql(insertedValuePrefix);
+                            renderTarget(builder, assignment.target, null);
+                            if (insertedValueSuffix != null) {
+                                builder.sql(insertedValueSuffix);
+                            }
+                        } else {
+                            renderExpression(builder, assignment.updateExpression, false);
                         }
-                    } else {
-                        renderExpression(builder, assignment.updateExpression, false);
+                    }
+                });
+                return this;
+            } finally {
+                if (!replacements.isEmpty()) {
+                    builder.popMutationExpressionMap();
+                }
+            }
+        }
+
+        /**
+         * update 表达式里引用的**目标表**属性表达式 → 不带表别名的列名。
+         *
+         * <p>收集范围是「update 表达式里出现的全部目标表属性表达式」，不只是本次赋值的左值 ——
+         * 否则 {@code update(a, b + 1)} 里 {@code b} 不是左值，仍会渲染成 {@code tb_2_.b}，
+         * 而 MySQL 的 {@code insert … on duplicate key update} 根本不给目标表起别名。</p>
+         *
+         * <p>多列目标（embedded / 关联 id）无法用裸列名表达，**不进替换表** ——
+         * 渲染时仍带别名，MySQL 会直接报 ERROR 1054（响亮失败）。
+         * 这里不能抛异常：本方法被 {@code appendUpdateAssignments(targetAlias=false)} 调用，
+         * 而 PG / SQLite 的 {@code on conflict do update} 走的是同一个入口，
+         * 它们的目标表**有**别名、渲染得出来。</p>
+         */
+        private Map<Object, String> targetAliasReplacements() {
+            Map<Object, String> map = new HashMap<>();
+            MetadataStrategy strategy = AbstractInsertFromSelectImpl.this.getSqlClient().getMetadataStrategy();
+            AstContext astContext = new AstContext(AbstractInsertFromSelectImpl.this.getSqlClient());
+            AstVisitor visitor = new AstVisitor(astContext) {
+                @Override
+                public void visitPropExpression(RealTable table, PropExpressionImplementor<?> expression) {
+                    if (!AbstractTypedTable.__refEquals(
+                            AbstractInsertFromSelectImpl.this.getTable(),
+                            expression.getTable()
+                    )) {
+                        return;
+                    }
+                    Target target = Target.of(expression, strategy);
+                    if (target.definition.size() == 1) {
+                        map.put(expression, target.definition.name(0));
                     }
                 }
-            });
-            return this;
+            };
+            astContext.pushStatement(AbstractInsertFromSelectImpl.this);
+            astContext.pushStatement(sourceQuery);
+            try {
+                for (Assignment assignment : updateAssignments()) {
+                    if (assignment.updateExpression != null) {
+                        ((Ast) assignment.updateExpression).accept(visitor);
+                    }
+                }
+            } finally {
+                astContext.popStatement();
+                astContext.popStatement();
+            }
+            return map;
         }
 
         @Override

@@ -109,7 +109,9 @@ final class InsertFromSelectRenderers {
             } else {
                 ctx.sql(" do update set ").enter(AbstractSqlBuilder.ScopeType.COMMA);
                 if (ctx.hasUpdateAssignments()) {
-                    ctx.appendUpdateAssignments(false, "excluded.", "");
+                    // 🚩 PG / SQLite：左值不能带别名（SET target columns cannot be qualified），
+                    //    右值必须带（否则与 excluded 伪表同名列歧义）
+                    ctx.appendUpdateAssignments(false, true, "excluded.", "");
                 } else {
                     ctx.separator().appendFakeUpdateAssignment(false, true);
                 }
@@ -174,7 +176,7 @@ final class InsertFromSelectRenderers {
                 }
                 ctx.sql(" then update set ").enter(AbstractSqlBuilder.ScopeType.COMMA);
                 if (ctx.hasUpdateAssignments()) {
-                    ctx.appendUpdateAssignments(true, null, null);
+                    ctx.appendUpdateAssignments(true, true, null, null);
                 } else {
                     ctx.separator().appendFakeUpdateAssignment(true, true);
                 }
@@ -194,18 +196,23 @@ final class InsertFromSelectRenderers {
 
     private static class MySqlRenderer implements InsertFromSelectRenderer {        @Override
         public boolean isSupported(InsertFromSelectContext ctx) {
-            if (ctx.hasReturning()) {
-                return false;
-            }
             if (ctx.hasConflictPredicate()) {
                 return false;
             }
             switch (ctx.getMode()) {
                 case INSERT:
-                    return true;
+                    // MySQL 没有 RETURNING —— 带 returning 的 insert 交回物化计划
+                    return !ctx.hasReturning();
                 case INSERT_IF_ABSENT:
                     return false;
                 case UPSERT:
+                    if (ctx.hasReturning()) {
+                        // 🚩 **带 returning 时走「多语句 upsert + select」** ——
+                        //    MySQL 没有 RETURNING，也没有 MERGE / 匿名块，
+                        //    所以同一条 SQL 里再接一条 select 把刚写的值取回来
+                        //    （冲突判定仍靠唯一索引，可空键列由 DDL 侧的函数索引兜住）。
+                        return true;
+                    }
                     return ctx.isNullableConflictTargetSupported() &&
                             ctx.isSimpleInsertedValueUpdate() &&
                             ctx.isConflictTargetUnambiguous();
@@ -225,11 +232,53 @@ final class InsertFromSelectRenderers {
                     .sql(" on duplicate key update ")
                     .enter(AbstractSqlBuilder.ScopeType.COMMA);
             if (ctx.hasUpdateAssignments()) {
-                ctx.appendUpdateAssignments(false, "values(", ")");
+                // 🚩 MySQL 的 `on duplicate key update` 不支持目标表别名 ⇒ 两侧都传 false
+                ctx.appendUpdateAssignments(false, false, "values(", ")");
             } else {
                 ctx.separator().appendFakeUpdateAssignment(false, false);
             }
             ctx.leave();
+            if (ctx.hasReturning()) {
+                // 🚩 **取值：同一条 SQL 里接一条 select** ——
+                //    按同一套冲突条件把刚写进去的那一行查出来（同一语句 / 同一事务，
+                //    看到的就是自己写的值；upsert 已经把行锁住了，并发被串行化）。
+                //    ⚠️ source 子查询会被**再渲染一次** ⇒ 它的绑定参数也出现两次，
+                //    参数按出现顺序绑定，位置天然对齐。
+                int columnCount = ctx.returningColumnCount();
+                ctx.sql("; select ");
+                ctx.enter(AbstractSqlBuilder.ScopeType.COMMA);
+                for (int i = 0; i < columnCount; i++) {
+                    if (i > 0) {
+                        ctx.separator();
+                    }
+                    ctx.appendReturningColumn(i);
+                }
+                ctx.leave();
+                ctx.sql(" from ");
+                ctx.appendTableName();
+                ctx.sql(" ");
+                ctx.appendTargetAlias();
+                ctx.sql(" join ");
+                ctx.appendSourceTable();
+                ctx.sql(" on (");
+                ctx.enter(AbstractSqlBuilder.ScopeType.AND);
+                ctx.appendConflictCondition();
+                ctx.leave();
+                ctx.sql(")");
+            }
+        }
+
+        @Override
+        public boolean isMultiStatement() {
+            // 带 returning 时渲染成「upsert; select」两条语句 ——
+            // 取值路径要用 execute() + getMoreResults()，不能 executeQuery()
+            return true;
+        }
+
+        @Override
+        public boolean isTargetAliasEnabled() {
+            // MySQL 的 insert … on duplicate key update 不支持目标表别名
+            return false;
         }
     }
 
@@ -297,7 +346,7 @@ final class InsertFromSelectRenderers {
                 }
                 ctx.sql(" then update set ").enter(AbstractSqlBuilder.ScopeType.COMMA);
                 if (ctx.hasUpdateAssignments()) {
-                    ctx.appendUpdateAssignments(true, null, null);
+                    ctx.appendUpdateAssignments(true, true, null, null);
                 } else {
                     ctx.separator().appendFakeUpdateAssignment(true, true);
                 }
@@ -529,7 +578,7 @@ final class InsertFromSelectRenderers {
                 }
                 ctx.sql(" then update set ").enter(AbstractSqlBuilder.ScopeType.COMMA);
                 if (ctx.hasUpdateAssignments()) {
-                    ctx.appendUpdateAssignments(true, null, null);
+                    ctx.appendUpdateAssignments(true, true, null, null);
                 } else {
                     ctx.separator().appendFakeUpdateAssignment(true, true);
                 }

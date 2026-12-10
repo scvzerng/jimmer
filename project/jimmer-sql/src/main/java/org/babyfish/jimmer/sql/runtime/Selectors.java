@@ -84,6 +84,68 @@ public class Selectors {
         return rows;
     }
 
+    /**
+     * 与 {@code select(...)} 唯一区别是**取结果集的方式**。
+     *
+     * <p>用于多语句场景（如 MySQL 的 {@code insert … on duplicate key update …; select …}）——
+     * 第一条语句只回 OK 包、不产生结果集，{@code executeQuery()} 会直接抛
+     * 「cannot issue statements that do not produce result sets」，
+     * 必须 {@code execute()} 之后用 {@code getMoreResults()} 跳到第一个结果集。</p>
+     *
+     * <p>🚩 <b>只在「方言没有 RETURNING、靠多语句把值取回来」这一条路径上使用</b>
+     * （见 {@code AbstractInsertFromSelectImpl.executeReturning} 的 MySQL 分支）；
+     * 其它查询一律走 {@code select}，行为不变。</p>
+     */
+    public static <R> List<R> selectMulti(
+            JSqlClientImplementor sqlClient,
+            Connection con,
+            String sql,
+            List<Object> variables,
+            @Nullable List<Integer> variablePositions,
+            List<Selection<?>> selections,
+            TupleCreator<?> tupleCreator,
+            ExecutionPurpose purpose,
+            JdbcOptions jdbcOptions
+    ) {
+        JdbcOptions effectiveJdbcOptions = effectiveJdbcOptions(sqlClient, jdbcOptions);
+        List<R> rows = sqlClient.getExecutor().execute(
+                new Executor.Args<>(
+                        sqlClient,
+                        con,
+                        sql,
+                        variables,
+                        variablePositions,
+                        purpose,
+                        null,
+                        null,
+                        (stmt, args) -> {
+                            applyJdbcOptions(stmt, effectiveJdbcOptions);
+                            Reader<?> reader = Readers.createReader(sqlClient, selections, tupleCreator);
+                            return Internal.usingSqlDraftContext(draftCtx -> {
+                                Reader.Context ctx = new Reader.Context(draftCtx, sqlClient);
+                                try (ResultSet resultSet = firstResultSet(stmt)) {
+                                    return readAll(resultSet, reader, ctx);
+                                }
+                            });
+                        }
+                )
+        );
+        FetcherUtil.fetch(sqlClient, con, selections, tupleCreator, rows);
+        return rows;
+    }
+
+    /** 跳过多语句里不产生结果集的前几条，取第一个结果集 */
+    private static ResultSet firstResultSet(PreparedStatement stmt) throws SQLException {
+        boolean hasResultSet = stmt.execute();
+        while (!hasResultSet) {
+            if (stmt.getUpdateCount() == -1) {
+                throw new SQLException("The statement does not produce any result set");
+            }
+            hasResultSet = stmt.getMoreResults();
+        }
+        return stmt.getResultSet();
+    }
+
     public static <R> Stream<R> stream(
             JSqlClientImplementor sqlClient,
             Connection con,

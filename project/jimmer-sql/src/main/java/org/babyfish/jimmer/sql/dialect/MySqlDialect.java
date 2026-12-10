@@ -12,6 +12,14 @@ import java.util.function.IntSupplier;
 public class MySqlDialect extends MySql5Dialect {
 
     @Override
+    public boolean isUpsertWithNullableKeySupported() {
+        // MySQL 的唯一索引把 NULL 视为互不相等，所以「可空键列的冲突」要靠库上的
+        // **函数索引**（`ifnull(col, 0)`）把 NULL 折叠掉才成立 —— 函数索引要 8.0.13+，
+        // 5.x 与 MariaDB 都没有 ⇒ 这个能力只挂在 8.x 上。
+        return true;
+    }
+
+    @Override
     public boolean isUpsertSupported() {
         return true;
     }
