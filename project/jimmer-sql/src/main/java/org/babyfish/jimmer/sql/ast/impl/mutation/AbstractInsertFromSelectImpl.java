@@ -10,6 +10,7 @@ import org.babyfish.jimmer.runtime.Internal;
 import org.babyfish.jimmer.sql.Associations;
 import org.babyfish.jimmer.sql.InheritanceType;
 import org.babyfish.jimmer.sql.KeyUniqueConstraint;
+import org.babyfish.jimmer.sql.collection.TypedList;
 import org.babyfish.jimmer.sql.association.meta.AssociationType;
 import org.babyfish.jimmer.sql.ast.*;
 import org.babyfish.jimmer.sql.ast.impl.*;
@@ -52,6 +53,7 @@ import org.babyfish.jimmer.sql.runtime.*;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.util.*;
 import java.util.stream.Stream;
@@ -61,6 +63,12 @@ abstract class AbstractInsertFromSelectImpl<S extends TableLike<?>>
         implements ReturningSelectable {
 
     enum Role {KEY, INSERT, UPDATE, MERGE}
+
+    /**
+     * The prefix of the PL/SQL variable that holds the i-th returned value
+     * (eg. {@code v_r0}, {@code v_r1}).
+     */
+    static final String RETURNING_VARIABLE_PREFIX = "v_r";
 
     final S source;
 
@@ -309,6 +317,9 @@ abstract class AbstractInsertFromSelectImpl<S extends TableLike<?>>
         }
         renderMutation(builder, selections);
         Tuple3<String, List<Object>, List<Integer>> sql = builder.build();
+        if (hasOutReturningParameter(sql.get_2())) {
+            return executeReturningViaOutParameter(con, sql, selections, tupleCreator);
+        }
         return Selectors.select(
                 getSqlClient(),
                 con,
@@ -319,6 +330,112 @@ abstract class AbstractInsertFromSelectImpl<S extends TableLike<?>>
                 tupleCreator,
                 ExecutionPurpose.command(QueryReason.NONE)
         );
+    }
+
+    private static boolean hasOutReturningParameter(List<Object> variables) {
+        for (Object variable : variables) {
+            if (variable instanceof OutReturningPlaceholder) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Execute a native upsert whose returned values are delivered through
+     * OUT bind parameters instead of a result set.
+     *
+     * <p>Used by Oracle: its {@code MERGE} has <b>no {@code RETURNING} clause</b>
+     * before 23ai, and in 23ai+ that clause can only target variables, never a
+     * result set ({@code ORA-00925: missing INTO keyword}). So the statement is
+     * a PL/SQL block that copies the returned values into OUT bind variables.
+     * The values are then read from the callable statement and turned into rows
+     * exactly like the values read from a result set.</p>
+     */
+    private <R> List<R> executeReturningViaOutParameter(
+            Connection con,
+            Tuple3<String, List<Object>, List<Integer>> sql,
+            List<Selection<?>> selections,
+            @Nullable TupleCreator<R> tupleCreator
+    ) {
+        List<Object> variables = sql.get_2();
+        // 🚩 OUT 参数的 JDBC 位置不是从第 1 位开始连续排的（前面全是输入参数），
+        //    按 selection 下标直接 getObject 会取到别的参数上。
+        int[] outPositions = DefaultExecutor.outParameterPositions(variables);
+        if (outPositions.length != selections.size()) {
+            throw new ExecutionException(
+                    "The number of OUT parameters (" + outPositions.length +
+                            ") does not match the number of returning selections (" +
+                            selections.size() + ")"
+            );
+        }
+        return getSqlClient().getExecutor().execute(
+                new Executor.Args<List<R>>(
+                        getSqlClient(),
+                        con,
+                        sql.get_1(),
+                        variables,
+                        sql.get_3(),
+                        ExecutionPurpose.command(QueryReason.NONE),
+                        null,
+                        // 🚩 OUT 参数要登记成 OUT ⇒ 语句必须是 CallableStatement ——
+                        //    StatementFactory 的返回类型是 PreparedStatement，
+                        //    CallableStatement 是它的子类型，直接返回即可。
+                        (c, s) -> c.prepareCall(s),
+                        (stmt, args) -> {
+                            CallableStatement callableStatement = (CallableStatement) stmt;
+                            callableStatement.execute();
+                            Object[] values = new Object[selections.size()];
+                            for (int i = 0; i < selections.size(); i++) {
+                                values[i] = convertOutValue(
+                                        callableStatement.getObject(outPositions[i]),
+                                        selections.get(i)
+                                );
+                            }
+                            List<R> rows = new ArrayList<>(1);
+                            rows.add(toReturningRow(values, tupleCreator));
+                            return rows;
+                        }
+                )
+        );
+    }
+
+    /**
+     * Convert the value read from an OUT bind parameter to the type declared by
+     * the returning selection.
+     *
+     * <p>The driver returns a {@link java.math.BigDecimal} for a NUMBER column,
+     * but the caller expects the property's own type (eg. {@code Long}).</p>
+     */
+    private static Object convertOutValue(Object value, Selection<?> selection) {
+        if (value == null || !(selection instanceof PropExpressionImplementor<?>)) {
+            return value;
+        }
+        ImmutableProp prop = ((PropExpressionImplementor<?>) selection).getProp();
+        Class<?> javaType = prop.getReturnClass();
+        if (javaType != null) {
+            // 🚩 **装箱后再判断** —— Kotlin 的 `Long` 属性，getter 返回的是原始类型
+            //    `long`，不装箱的话 `Number.isAssignableFrom(long.class)` 是 false
+            //    ⇒ 转换被跳过 ⇒ 调用方拿到 BigDecimal ⇒ ClassCastException。
+            javaType = Classes.boxTypeOf(javaType);
+        }
+        if (value instanceof Number && javaType != null && Number.class.isAssignableFrom(javaType)) {
+            Number number = (Number) value;
+            if (javaType == Long.class) {
+                return number.longValue();
+            } else if (javaType == Integer.class) {
+                return number.intValue();
+            } else if (javaType == Short.class) {
+                return number.shortValue();
+            } else if (javaType == Byte.class) {
+                return number.byteValue();
+            } else if (javaType == Double.class) {
+                return number.doubleValue();
+            } else if (javaType == Float.class) {
+                return number.floatValue();
+            }
+        }
+        return value;
     }
 
     private SqlBuilder prepareBuilder(@Nullable List<Selection<?>> returningSelections) {
@@ -1744,6 +1861,67 @@ abstract class AbstractInsertFromSelectImpl<S extends TableLike<?>>
                 renderTarget(builder, target, null);
             }
             builder.leave();
+            return this;
+        }
+
+        @Override
+        public int returningColumnCount() {
+            return returningSelections != null ? returningSelections.size() : 0;
+        }
+
+        @Override
+        public Class<?> returningColumnJavaType(int index) {
+            if (returningSelections == null || index >= returningSelections.size()) {
+                throw new IllegalArgumentException(
+                        "There is no returning column at index " + index
+                );
+            }
+            Selection<?> selection = returningSelections.get(index);
+            if (!(selection instanceof PropExpressionImplementor<?>)) {
+                return null;
+            }
+            // 🚩 **装箱** —— Kotlin 的 `Long` 属性，getter 返回的是原始类型 `long`
+            Class<?> javaType = ((PropExpressionImplementor<?>) selection).getProp().getReturnClass();
+            return javaType != null ? Classes.boxTypeOf(javaType) : null;
+        }
+
+        @Override
+        public InsertFromSelectContext appendReturningColumn(int index) {
+            if (returningSelections == null || index >= returningSelections.size()) {
+                throw new IllegalArgumentException(
+                        "There is no returning column at index " + index
+                );
+            }
+            SqlBuilder builder = builder();
+            Selection<?> selection = returningSelections.get(index);
+            Target target = Target.of(
+                    (PropExpression<?>) selection,
+                    getSqlClient().getMetadataStrategy()
+            );
+            // 🚩 带目标别名渲染 —— 取回值那条 SELECT 读的是**目标表**的列
+            //    （tb_2_."col"），不是源表的。
+            renderTarget(builder, target, targetAlias(builder));
+            return this;
+        }
+
+        @Override
+        public InsertFromSelectContext appendReturningVariableName(int index) {
+            builder().sql(RETURNING_VARIABLE_PREFIX + index);
+            return this;
+        }
+
+        @Override
+        public InsertFromSelectContext appendReturningVariableAssignment(int index) {
+            SqlBuilder builder = builder();
+            // 🚩 OUT 参数占位符由 rawVariable 写入 ——
+            //    它同时把 `?` 写进 SQL、把占位符登记到变量列表，
+            //    两边的位置天然对齐。写死一个 `?` 会多出一个没有变量对应的占位符，
+            //    后面的 OUT 参数位置就整体错位。
+            builder.sql(" ");
+            builder.rawVariable(
+                    OutReturningPlaceholder.of(returningColumnJavaType(index))
+            );
+            builder.sql(" := " + RETURNING_VARIABLE_PREFIX + index + ";");
             return this;
         }
 

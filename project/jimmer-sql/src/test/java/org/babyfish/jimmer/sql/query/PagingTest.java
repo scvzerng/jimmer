@@ -280,16 +280,12 @@ public class PagingTest extends AbstractQueryTest {
                 }).distinct().offset(1).limit(2),
                 ctx -> {
                     ctx.sql(
-                            "select * from (" +
-                                    "select core__.*, rownum rn__ " +
-                                    "from (" +
-                                    "select distinct tb_1_.NAME " +
+                            "select distinct tb_1_.NAME " +
                                     "from BOOK tb_1_ " +
-                                    "order by tb_1_.NAME asc" +
-                                    ") core__ where rownum <= ?" +
-                                    ") limited__ where rn__ > ?"
+                                    "order by tb_1_.NAME asc " +
+                                    "offset ? rows fetch next ? rows only"
                     );
-                    ctx.variables(3L, 1L);
+                    ctx.variables(1L, 2);
                     ctx.rows(Arrays.asList("GraphQL in Action", "Learning GraphQL"));
                 }
         );
@@ -306,13 +302,12 @@ public class PagingTest extends AbstractQueryTest {
                 }).distinct().offset(0).limit(2),
                 ctx -> {
                     ctx.sql(
-                            "select core__.* from (" +
-                                    "select distinct tb_1_.NAME " +
+                            "select distinct tb_1_.NAME " +
                                     "from BOOK tb_1_ " +
-                                    "order by tb_1_.NAME asc" +
-                                    ") core__ where rownum <= ?"
+                                    "order by tb_1_.NAME asc " +
+                                    "offset ? rows fetch next ? rows only"
                     );
-                    ctx.variables(2L);
+                    ctx.variables(0L, 2);
                     ctx.rows(Arrays.asList("Effective TypeScript", "GraphQL in Action"));
                 }
         );

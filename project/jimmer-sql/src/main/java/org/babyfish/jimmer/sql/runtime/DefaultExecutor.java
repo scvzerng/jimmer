@@ -26,8 +26,35 @@ public class DefaultExecutor implements Executor {
             JSqlClientImplementor sqlClient
     ) throws Exception {
         ParameterIndex parameterIndex = new ParameterIndex();
+        // 🚩 **先登记 OUT 参数，再绑输入值** ——
+        //    驱动不允许「先把输入值绑上、再登记 OUT 参数」。
+        int[] outPositions = outParameterPositions(variables);
+        if (outPositions.length > 0) {
+            if (!(stmt instanceof CallableStatement)) {
+                throw new ExecutionException(
+                        "The statement of an OUT bind parameter must be a CallableStatement"
+                );
+            }
+            CallableStatement callableStatement = (CallableStatement) stmt;
+            int outIndex = 0;
+            for (Object variable : variables) {
+                if (variable instanceof OutReturningPlaceholder) {
+                    // 🚩 OUT 参数的类型由**列的 Java 类型**决定（Oracle 侧数值列是 NUMBER、
+                    //    字符串列是 VARCHAR2）—— 登记后由驱动在执行完时回填。
+                    callableStatement.registerOutParameter(
+                            outPositions[outIndex++],
+                            ((OutReturningPlaceholder) variable).jdbcType()
+                    );
+                }
+            }
+        }
         for (Object variable : variables) {
-            if (variable instanceof DbLiteral) {
+            if (variable instanceof OutReturningPlaceholder) {
+                // 🚩 OUT 占位符在 SQL 里就是一个 `?` ——
+                //    值不绑（由驱动回填），但必须占住参数位置，
+                //    否则后面的输入参数会整体前移一位。
+                parameterIndex.get();
+            } else if (variable instanceof DbLiteral) {
                 DbLiteral literal = (DbLiteral) variable;
                 literal.setParameter(
                         stmt,
@@ -44,6 +71,29 @@ public class DefaultExecutor implements Executor {
                 stmt.setObject(parameterIndex.get(), variable);
             }
         }
+    }
+
+    /**
+     * The JDBC positions (1-based) of the OUT bind parameters of the given
+     * variable list, in the order in which they appear.
+     *
+     * <p>Every variable occupies exactly one bind position, so the position of
+     * a variable is simply its index plus one.</p>
+     */
+    public static int[] outParameterPositions(List<Object> variables) {
+        ParameterIndex parameterIndex = new ParameterIndex();
+        List<Integer> positions = new ArrayList<>();
+        for (Object variable : variables) {
+            int position = parameterIndex.get();
+            if (variable instanceof OutReturningPlaceholder) {
+                positions.add(position);
+            }
+        }
+        int[] result = new int[positions.size()];
+        for (int i = 0; i < result.length; i++) {
+            result[i] = positions.get(i);
+        }
+        return result;
     }
 
     @Override

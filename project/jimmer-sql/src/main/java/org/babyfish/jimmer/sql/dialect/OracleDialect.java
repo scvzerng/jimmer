@@ -9,6 +9,7 @@ import org.babyfish.jimmer.sql.ast.query.LockWait;
 import org.jetbrains.annotations.Nullable;
 
 import java.math.BigDecimal;
+import java.sql.Types;
 import java.time.*;
 import java.util.UUID;
 import java.util.function.IntSupplier;
@@ -20,33 +21,36 @@ public class OracleDialect extends DefaultDialect {
     @Override
     public void paginate(PaginationContext ctx) {
         long offset = ctx.getOffset();
-        if (offset == 0) {
-            limit(ctx);
-        } else {
-            if (ctx.isIdOnly()) {
-                ctx.sql("select limited__.*");
-                if (ctx.isIdOnly()) {
-                    ctx.sql(", rownum ").sql(OPTIMIZE_CORE_ROW_NUMBER_ALIAS);
-                }
-            } else {
-                ctx.sql("select *");
-            }
-            ctx.sql(" from (");
-            limit(ctx);
-            ctx.sql(") limited__ where rn__ > ");
-            ctx.variable(offset);
-        }
-    }
-
-    private void limit(PaginationContext ctx) {
-        long offset = ctx.getOffset();
         int limit = ctx.getLimit();
-        String rnProjection = offset > 0 ? ", rownum rn__" : "";
-        ctx
-                .sql("select core__.*" + rnProjection + " from (").newLine()
-                .origin()
-                .newLine().sql(") core__ where rownum <= ")
-                .variable(offset + limit);
+        PaginationContext origin = ctx.origin();
+        // 🚩 **Oracle 12c+ 的 `offset ... rows fetch next ... rows only`** ——
+        //    它**直接改写原查询、不套内联视图**。
+        //
+        //    旧形态 `select core__.* from (<origin>) core__ where rownum <= ?` 会炸：
+        //    内联视图里常常有**重名列**（关联 fetch 时每张表各带一个 id），
+        //    Oracle 对内联视图的**重名列**直接报
+        //    `ORA-00918: id: column ambiguously specified`
+        //    —— `select *` 也一样（展开时仍按名字解析）。
+        //
+        //    ⇒ 分页必须走「不套视图」的形态（与 SqlServerDialect 一样）。
+        //
+        // 🚩 **没有 ORDER BY 时不要补 `order by (select null)`** ——
+        //    ① Oracle 的 `offset/fetch` **不要求** ORDER BY
+        //       （19c SQL Language Reference：row_limiting_clause 的 offset 子句可选，
+        //        ORDER BY 非强制）；
+        //    ② 补了反而会炸：聚合查询（count/sum，无 group by）带 `order by (select null)`
+        //       会报 **`ORA-00937: 不是单组分组函数`** ——
+        //       标量子查询不是聚合的一部分、也不在 group by 里。
+        //    （`order by 0` 也不行 ⇒ ORA-01785。）
+        //    ⇒ 无排序时的分页顺序本来就是未定义的（官方原文：
+        //    “If you do not use an ORDER BY clause, the result set ...
+        //    will typically have the order in which the records were inserted”）。
+        origin
+                .sql(" offset ")
+                .variable(offset)
+                .sql(" rows fetch next ")
+                .variable(limit)
+                .sql(" rows only");
     }
 
     @Override
@@ -126,6 +130,32 @@ public class OracleDialect extends DefaultDialect {
             return "timestamp with time zone";
         }
         return null;
+    }
+
+    /**
+     * null 参数的 JDBC 类型。
+     *
+     * <p>🚩 <b>Oracle 没有 BOOLEAN 类型</b> —— 布尔列在 Oracle 上是 {@code NUMBER}（存 0/1），
+     * 见 {@link #sqlType(Class)} 里 {@code boolean → "number"} 的映射。
+     * 但 JDBC 的 {@link java.sql.Types#BOOLEAN} 传给 Oracle 驱动会报：
+     * <ul>
+     *     <li>{@code setNull(i, Types.BOOLEAN)} ⇒ {@code ORA-17004 无效的列类型: 16}
+     *         （19c / 26ai 实测都一样）</li>
+     *     <li>{@code setObject(i, Boolean.TRUE)} ⇒ 驱动会转成 1/0，**没问题**</li>
+     * </ul>
+     * ⇒ 所以只有「<b>值为 null 的布尔参数</b>」会炸：默认映射是 {@code Types.BOOLEAN}，
+     * 而列是 NUMBER ⇒ 类型不匹配 ⇒ {@code ORA-00932 数据类型不一致: 应为 NUMBER, 但却获得 BOOLEAN}。
+     *
+     * <p>⇒ 这里把 {@code Boolean} 的 null 参数类型改成 {@link java.sql.Types#NUMERIC}，
+     * 与列的实际类型对齐。
+     * （非 null 的布尔参数走 {@code setObject}，驱动能处理 ⇒ 不受影响。）</p>
+     */
+    @Override
+    public int resolveJdbcType(Class<?> sqlType) {
+        if (sqlType == boolean.class || sqlType == Boolean.class) {
+            return Types.NUMERIC;
+        }
+        return super.resolveJdbcType(sqlType);
     }
 
     @Override

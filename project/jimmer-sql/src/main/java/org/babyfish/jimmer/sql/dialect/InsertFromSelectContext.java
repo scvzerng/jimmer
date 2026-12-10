@@ -119,4 +119,77 @@ public interface InsertFromSelectContext {
                         "\""
         );
     }
+
+    /**
+     * The number of returning columns.
+     *
+     * <p>Used by dialects that deliver the returned values through OUT bind
+     * parameters rather than through a result set.</p>
+     */
+    default int returningColumnCount() {
+        throw new UnsupportedOperationException(
+                "The returning column count is not supported by \"" +
+                        getClass().getName() +
+                        "\""
+        );
+    }
+
+    /**
+     * The Java type of the i-th returning column (eg. {@code Long} / {@code String}).
+     *
+     * <p>Used by dialects that deliver the returned values through OUT bind
+     * parameters (Oracle's PL/SQL block) — the bind type and the PL/SQL
+     * variable type have to match the column's own type.</p>
+     *
+     * @param index the zero-based index of the returning column
+     */
+    default Class<?> returningColumnJavaType(int index) {
+        throw new UnsupportedOperationException(
+                "The returning column type is not supported by \"" +
+                        getClass().getName() +
+                        "\""
+        );
+    }
+
+    /**
+     * Append the i-th returning column, qualified by the target alias
+     * (eg. {@code tb_2_."current_sequence"}).
+     *
+     * @param index the zero-based index of the returning column
+     */
+    default InsertFromSelectContext appendReturningColumn(int index) {
+        throw new UnsupportedOperationException(
+                "The returning column is not supported by \"" +
+                        getClass().getName() +
+                        "\""
+        );
+    }
+
+    /**
+     * Append the name of the variable that holds the i-th returned value
+     * (eg. {@code v_r0}).
+     *
+     * @param index the zero-based index of the returning column
+     */
+    default InsertFromSelectContext appendReturningVariableName(int index) {
+        throw new UnsupportedOperationException(
+                "The returning variable name is not supported by \"" +
+                        getClass().getName() +
+                        "\""
+        );
+    }
+
+    /**
+     * Append the assignment that copies the variable of the i-th returned value
+     * to an OUT bind parameter (eg. {@code ? := v_r0}).
+     *
+     * @param index the zero-based index of the returning column
+     */
+    default InsertFromSelectContext appendReturningVariableAssignment(int index) {
+        throw new UnsupportedOperationException(
+                "The returning variable assignment is not supported by \"" +
+                        getClass().getName() +
+                        "\""
+        );
+    }
 }
